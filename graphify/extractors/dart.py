@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 from graphify.extractors.engine import _underscore_salted_nid
+from graphify.extractors.resolution import _resolve_dart_import_target
 from graphify.ids import normalize_id
 
 # A match starting with `typedef` is declared in step 2.5, so the variable and
@@ -1243,6 +1244,14 @@ def extract_dart(path: Path) -> dict:
             for bm in branch_re.finditer(m.group("branches")):
                 uris.append((bm.group("uri"), m.start("branches") + bm.start("uri"), "conditional_uri"))
             for pkg, offset, context in uris:
+                # A URI that names a file on disk points at that file's own node,
+                # so "who imports this file" and `affected` work (#2329); one
+                # outside the project keeps its URI node.
+                resolved = _resolve_dart_import_target(pkg, str(path))
+                if resolved is not None:
+                    add_edge(file_nid, _make_id(str(resolved)), relation, context=context, line=_line_at(offset))
+                    edges[-1]["target_file"] = str(resolved)
+                    continue
                 tgt_nid = _make_id(pkg)
                 add_node(tgt_nid, pkg, source_file=None)
                 add_edge(file_nid, tgt_nid, relation, context=context, line=_line_at(offset))
