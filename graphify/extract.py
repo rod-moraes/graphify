@@ -15218,8 +15218,9 @@ def extract(
     # other file is in `paths` and the loop below canonicalizes that node's
     # scan-path id. On an incremental run that edits only Foo.xaml it was never
     # registered, so the absolute path leaked into the persisted id.
-    for _n in all_nodes:
-        _sf = _n.get("source_file")
+    # A Dart part's symbols carry their library's prefix (#3522), so the library
+    # is registered the same way when only the part is in this batch.
+    for _sf in (_n.get(_key) for _n in all_nodes for _key in ("source_file", "_id_scope_file")):
         if not _sf or not isinstance(_sf, str):
             continue
         _raw_sp = Path(_sf)
@@ -15410,9 +15411,11 @@ def extract(
             if n.get("type") == "package":
                 continue
             try:
-                entry = prefix_remap.get(_walked(sf))
-                if entry is None and _resolved(sf) not in real_paths:
-                    entry = prefix_remap.get(_resolved(sf))
+                # A Dart part's symbols carry their library's prefix (#3522).
+                owner = n.get("_id_scope_file") or sf
+                entry = prefix_remap.get(_walked(owner))
+                if entry is None and _resolved(owner) not in real_paths:
+                    entry = prefix_remap.get(_resolved(owner))
             except Exception:
                 continue
             if entry is None:
@@ -16781,6 +16784,10 @@ def extract(
         # and `_cpp_include_proof`: an incremental rebuild hands it back on an
         # unchanged package __init__.py's import edges as resolution context,
         # so a changed file's `pkg.Name()` resolves as in a full build.
+    # _id_scope_file only told the prefix remap whose prefix a Dart part's
+    # symbols carry (#3522); nothing reads it after that.
+    for n in all_nodes:
+        n.pop("_id_scope_file", None)
 
     # Tag AST provenance so the incremental watch rebuild can distinguish
     # AST-extracted nodes from semantic/LLM nodes. On a full re-extraction
