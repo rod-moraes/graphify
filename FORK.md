@@ -65,7 +65,7 @@ O `uv tool install` não lê o `uv.lock`. Exporte as versões dele e passe como
 restrição, no commit já testado:
 
 ```bash
-SHA=b460f2f3b485759e92cac03347dd60223d37dfba
+SHA=bcd1da65c8718dc760cc95da2a1cdfa780df1848
 git clone https://github.com/rod-moraes/graphify.git graphify-fork
 git -C graphify-fork checkout "$SHA"
 uv export --project graphify-fork --frozen --no-dev --no-emit-project --no-hashes \
