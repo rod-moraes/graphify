@@ -3370,7 +3370,7 @@ def _built_by_other_extractor(out: Path) -> bool:
     looks at changed files would keep the old graph, or mix the two. The evidence
     is the stamp of the last rebuild or an AST cache left only by the other
     extractor. With neither, the manifest vouches for files without saying who
-    read them, so the answer is yes, once: that run leaves a cache behind. Must be
+    read them, so the answer is yes, once: every run leaves its mark. Must be
     asked before anything opens the AST cache: opening it removes the other
     extractor's entries.
     """
@@ -3392,10 +3392,19 @@ def _built_by_other_extractor(out: Path) -> bool:
     return epoch not in built
 
 
-def _forget_other_extractor(out: Path) -> None:
-    """Drop the last rebuild's stamp, once a full re-extraction by ``extract``
-    replaced the graph it described. Its own cache then says who built this one."""
-    (out / _BUILD_STATE_NAME).unlink(missing_ok=True)
+def _mark_extractor(out: Path, replaced: bool) -> None:
+    """Leave word that this extractor built the graph ``extract`` just wrote.
+
+    The mark is its AST cache directory, empty when no file of the project is
+    cached (JS and TS are not). ``replaced`` says that all code was read again: the
+    last rebuild's stamp then describes a graph that is gone.
+    """
+    try:
+        (out / "cache" / "ast" / _extractor_epoch()).mkdir(parents=True, exist_ok=True)
+        if replaced:
+            (out / _BUILD_STATE_NAME).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _scan_digest(detected: dict) -> str:

@@ -5352,7 +5352,7 @@ def dispatch_command(cmd: str) -> None:
             files_by_type = {}
         elif incremental_mode:
             print(f"[graphify extract] incremental scan of {target}")
-            from graphify.watch import _built_by_other_extractor, _forget_other_extractor
+            from graphify.watch import _built_by_other_extractor
 
             other_extractor = _built_by_other_extractor(graphify_out)
             detection = _detect_incremental(
@@ -6635,8 +6635,8 @@ def dispatch_command(cmd: str) -> None:
             except OSError:
                 pass
             stages.mark("write")
-            if other_extractor:
-                _forget_other_extractor(graphify_out)
+            from graphify.watch import _mark_extractor
+            _mark_extractor(graphify_out, other_extractor)
             cost = _estimate_cost(
                 backend, merged["input_tokens"], merged["output_tokens"]
             )
@@ -6883,8 +6883,8 @@ def dispatch_command(cmd: str) -> None:
                 _save_extract_manifest()
         except Exception as exc:
             print(f"[graphify extract] warning: could not write manifest: {exc}", file=sys.stderr)
-        if other_extractor:
-            _forget_other_extractor(graphify_out)
+        from graphify.watch import _mark_extractor
+        _mark_extractor(graphify_out, other_extractor)
 
         cost = _estimate_cost(backend, merged["input_tokens"], merged["output_tokens"])
         print(

@@ -176,6 +176,29 @@ def test_a_graph_with_no_cache_nor_stamp_is_read_again_once(tmp_path: Path, monk
     assert asked == [True, False]
 
 
+@pytest.mark.parametrize("flags", [("--no-cluster",), ()])
+def test_a_project_whose_files_are_never_cached_is_read_once(tmp_path: Path, flags: tuple[str, ...]) -> None:
+    """JS and TS leave no AST cache, so `extract` itself has to say who built the graph."""
+    import shutil
+
+    def read_again() -> bool:
+        env = {k: v for k, v in os.environ.items() if "API_KEY" not in k and not k.startswith("GRAPHIFY_")}
+        env.update(GRAPHIFY_BACKEND="none", GRAPHIFY_NO_AUTO_REFRESH="1", PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        done = subprocess.run([sys.executable, "-m", "graphify", "extract", ".", "--code-only", *flags], env=env,
+                              cwd=tmp_path, text=True, capture_output=True, timeout=60)
+        assert done.returncode == 0, done.stdout + done.stderr
+        return "built by another graphify" in done.stdout + done.stderr
+
+    cache = tmp_path / "graphify-out/cache"
+    (tmp_path / "one.ts").write_text("export const one = 1;\n", encoding="utf-8")
+    assert not read_again()
+    assert not list(cache.glob("ast/*/*.json")), "TS is cached now: this test needs another language"
+    (tmp_path / "two.ts").write_text("export const two = 2;\n", encoding="utf-8")
+    assert not read_again()
+    shutil.rmtree(cache)
+    assert [read_again(), read_again()] == [True, False]
+
+
 def test_a_use_with_no_known_type_follows_an_incremental_run(tmp_path: Path) -> None:
     """What `affected` says of unresolved uses comes from node attributes: an
     edit has to move them as it moves the edges."""
