@@ -43,12 +43,12 @@ def _answer(graph: nx.Graph, name: str, **options) -> list[str]:
     return format_affected_files(graph, seed, **options).splitlines()[1:]
 
 
-def _links(graph: nx.DiGraph, target: str) -> list[tuple[int, str]]:
+def _links(graph: nx.Graph, target: str) -> list[tuple[int, str]]:
     """``(line, confidence)`` of every use linked to ``target``, "Type.member"."""
     seed = resolve_seed(graph, target)
     out = []
-    for _, _, data in graph.in_edges(seed, data=True):
-        if data["relation"] in ("calls", "references"):
+    for _, used, data in graph.edges(data=True):
+        if used == seed and data["relation"] in ("calls", "references"):
             out += [(int(row["source_location"][1:]), row["confidence"]) for row in (data, *data.get("also_seen", ()))]
     return sorted(out)
 

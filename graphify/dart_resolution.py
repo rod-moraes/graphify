@@ -973,6 +973,7 @@ class _Body:
         none is written: `first(carts)` for `T first<T>(List<T> all)`."""
         if callee is None or callee[0] not in "CF":
             return ()
+        params: list | tuple
         if callee[0] == "C":
             names = callee[1].tparams
             ctor = callee[1].raw["c"].get("" if callee[2] == "new" else callee[2])
