@@ -59,6 +59,8 @@ class AffectedHit:
     via_location: "str | None" = None
     # Every line of the traversed edge in via_file (source_location + also_seen).
     via_lines: "tuple[int, ...]" = ()
+    # The node the traversed edge leads to: the seed, or a member of it.
+    via_target: "str | None" = None
 
 
 def _node_label(graph: nx.Graph, node_id: str) -> str:
@@ -473,6 +475,7 @@ def affected_nodes(
                 via_file=str(data.get("source_file") or "") or None,
                 via_location=str(data.get("source_location") or "") or None,
                 via_lines=tuple(edge_lines(data)),
+                via_target=current,
             )
             hits.append(hit)
             if not queued:
@@ -502,10 +505,6 @@ def resolve_seed_outcome(
     return None, [str(node_id) for node_id in rivals]
 
 
-# Use sites listed per node; the rest are counted.
-_MAX_SITES = 8
-
-
 def format_affected(
     graph: nx.Graph,
     query: str,
@@ -514,13 +513,8 @@ def format_affected(
     depth: int = 2,
     root: Path | None = None,
     seed: str | None = None,
-    max_indirect: int | None = None,
 ) -> str:
-    """Render the impact of ``query``: direct users first, each at its use sites.
-
-    ``max_indirect`` caps the nodes listed beyond depth 1; the count left out is
-    always stated.
-    """
+    """Render every affected node with every line it uses ``query`` on."""
     relation_list = tuple(relations)
     if seed is None:
         seed = resolve_seed(graph, query, root)
@@ -536,29 +530,97 @@ def format_affected(
         lines.append("No affected nodes found.")
         return "\n".join(lines)
 
-    left_out = 0
-    if max_indirect is not None:
-        direct = [hit for hit in hits if hit.depth <= 1]
-        indirect = [hit for hit in hits if hit.depth > 1]
-        left_out = max(0, len(indirect) - max_indirect)
-        hits = direct + indirect[:max_indirect]
     for hit in hits:
         data = graph.nodes[hit.node_id]
         if hit.via_location:
             # The relation SITE in this node's file (call/import/reference line),
             # labeled by [via_relation] so it's never mistaken for a def line.
-            where = ",".join(f"L{n}" for n in hit.via_lines[:_MAX_SITES]) if len(hit.via_lines) > 1 else hit.via_location
-            if len(hit.via_lines) > _MAX_SITES:
-                where += f" (+{len(hit.via_lines) - _MAX_SITES} lines)"
+            where = ",".join(f"L{n}" for n in hit.via_lines) if len(hit.via_lines) > 1 else hit.via_location
             location = f"{hit.via_file or data.get('source_file') or '-'}:{where}"
         else:
             location = _format_location(data)  # honest fallback: the node's own def line
         lines.append(
             f"- {_node_label(graph, hit.node_id)} [{hit.via_relation}] {location}"
         )
-    if left_out:
-        lines.append(f"... and {left_out} more beyond depth 1 (--all lists them, --depth 1 drops them)")
     return "\n".join(lines)
+
+
+# Files listed in the short answer: those that use the node itself or, when none
+# does, a few of the next section. Every section states its real total, so a
+# short list never reads as the whole one.
+_DIRECT_FILES = 60
+_OTHER_FILES = 3
+_LINES_PER_FILE = 3
+
+# How languages name the member a construction call links to.
+_CONSTRUCTORS = frozenset({"__init__", "constructor", "__construct", "initialize", "new", "init"})
+
+
+def _is_constructor_of(graph: nx.Graph, member: str, owner: str) -> bool:
+    name = _node_label(graph, member).lstrip(".").split("(")[0]
+    cls = _node_label(graph, owner).split("(")[0]
+    return name in _CONSTRUCTORS or name == cls or name.startswith(f"{cls}.")
+
+
+def format_affected_files(
+    graph: nx.Graph,
+    seed: str,
+    *,
+    relations: Iterable[str] = DEFAULT_AFFECTED_RELATIONS,
+    depth: int = 2,
+    all_hint: str = "--all",
+) -> str:
+    """The files affected by ``seed``, one line each: the short answer.
+
+    Files that use the node itself come first, then those that only touch a
+    member of it, then the ones reached through those. ``all_hint`` names the
+    option that leads to ``format_affected``.
+    """
+    relation_list = tuple(relations)
+    home = str(graph.nodes[seed].get("source_file") or "")
+    sections: tuple[dict[str, set[int]], ...] = ({}, {}, {})
+    for hit in affected_nodes(graph, seed, relations=relation_list, depth=depth):
+        data = graph.nodes[hit.node_id]
+        path = hit.via_file or str(data.get("source_file") or "") or _node_label(graph, hit.node_id)
+        if hit.via_relation == "defines" and path == home:
+            continue  # the file that declares it, named in the first line
+        if hit.depth > 1:
+            rank = 2
+        elif hit.via_target in (None, seed) or _is_constructor_of(graph, str(hit.via_target), seed):
+            rank = 0
+        else:
+            rank = 1
+        lines = hit.via_lines or tuple(_line_numbers(hit.via_location or data.get("source_location")))
+        sections[rank].setdefault(path, set()).update(lines)
+
+    out = [f"{_node_label(graph, seed)} {_format_location(graph.nodes[seed])}"]
+    if relation_list != DEFAULT_AFFECTED_RELATIONS:
+        out.append(f"Relations: {', '.join(relation_list)}")
+    if not any(sections):
+        out.append("No affected nodes found.")
+        return "\n".join(out)
+    titles = ("Use it", "Use only its members", f"Indirect (depth {depth})")
+    listed: set[str] = set()
+    for title, files in zip(titles, sections):
+        limit = _DIRECT_FILES if files is sections[0] else 0 if listed - {home} else _OTHER_FILES
+        rows = sorted((-len(lines), path) for path, lines in files.items() if path not in listed)
+        listed.update(path for _, path in rows)
+        if not rows:
+            continue
+        cut = f", {limit or 'none'} listed ({all_hint} lists all)" if len(rows) > limit else ""
+        out.append(f"{title}: {len(rows)} file{'s' if len(rows) > 1 else ''}{cut}")
+        for _, path in rows[:limit]:
+            lines = sorted(files[path])
+            more = f"+{len(lines) - _LINES_PER_FILE}" if len(lines) > _LINES_PER_FILE else ""
+            where = ",".join(map(str, lines[:_LINES_PER_FILE])) + more
+            shown = "(its own file)" if path == home else path
+            out.append(f"{shown}:{where}" if where else shown)
+    return "\n".join(out)
+
+
+def _line_numbers(location: object) -> list[int]:
+    head = str(location or "").lstrip("L").split("-")[0]
+    return [int(head)] if head.isdigit() else []
 
 
 def load_graph(path: Path) -> nx.Graph:

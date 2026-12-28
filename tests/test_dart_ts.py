@@ -153,6 +153,18 @@ def test_a_relative_import_stops_at_the_package_root(tmp_path: Path) -> None:
     assert ("room.dart", "lamp.dart") in graph.edges("imports", "imports_from")
 
 
+def test_naming_a_class_to_reach_its_member_is_a_use_of_both(tmp_path: Path) -> None:
+    graph = _Graph(tmp_path, {
+        "lib/cart.dart": CART,
+        "lib/use.dart": "import 'cart.dart';\nfinal cart = Cart.fromJson({});\nint sum(Cart c) => c.total();\n",
+        "lib/far.dart": "import 'use.dart';\nint more() => cart.total();\n",
+    })
+    uses = graph.edges("calls", "references")
+    assert {("use.dart:cart", "cart.dart:Cart"), ("use.dart:cart", "cart.dart:.fromJson()")} <= uses
+    assert ("far.dart:more()", "cart.dart:.total()") in uses
+    assert ("far.dart:more()", "cart.dart:Cart") not in uses
+
+
 def test_two_packages_of_one_name_keep_to_their_own_files(tmp_path: Path) -> None:
     paths = []
     for root in ("one", "two"):

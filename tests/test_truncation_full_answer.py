@@ -38,7 +38,7 @@ def _explain(monkeypatch, capsys, graph_path, *extra):
 def test_explain_cut_names_the_total_and_the_option(monkeypatch, tmp_path, capsys):
     out = _explain(monkeypatch, capsys, _write_hub_graph(tmp_path))
     assert "Connections (25):" in out
-    assert "... and 5 more (--all lists all 25)" in out
+    assert "Used by: 3 files, 25 connections" in out
 
 
 def test_explain_all_lists_every_connection(monkeypatch, tmp_path, capsys):
@@ -46,7 +46,7 @@ def test_explain_all_lists_every_connection(monkeypatch, tmp_path, capsys):
     listed = [l for l in out.splitlines() if l.startswith("  <-- caller_")]
     assert len(listed) == 25
     assert "more" not in out
-    assert "Grouped by file:" not in out
+    assert "Used by:" not in out
 
 
 def _budget_hint(text: str) -> int:

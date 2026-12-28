@@ -11,7 +11,7 @@ from array import array
 from collections import Counter, OrderedDict
 from pathlib import Path
 import threading
-from typing import NamedTuple
+from typing import Any, NamedTuple
 import networkx as nx
 from networkx.readwrite import json_graph
 from graphify.paths import consumed, read_graph_json
@@ -3427,6 +3427,67 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
     return lines
 
 
+# Up to this many connections each get a line; more are folded by file.
+_PLAIN_CONNECTIONS = 5
+_USER_FILES, _USED_FILES, _NAMES, _LINES = 5, 3, 3, 3
+
+
+def _connections_by_file(G: nx.Graph, nid: str, connections: list[tuple[str, str, dict]], all_hint: str) -> list[str]:
+    """A short view of ``connections`` (direction, neighbor id, edge data).
+
+    One line per file: the node's own first, then the files that use it, then
+    those it uses, the busiest first. What is left out is counted.
+    """
+    from graphify.build import edge_lines
+
+    home = str(G.nodes[nid].get("source_file") or "")
+    groups: dict[tuple[int, str], list[tuple[str, dict]]] = {}
+    for direction, nb, data in connections:
+        # The file of the node at the other end: that is the one to open.
+        path = str(G.nodes[nb].get("source_file") or data.get("source_file") or "")
+        rank = 0 if path == home else 1 if direction == "in" else 2
+        groups.setdefault((rank, path), []).append((nb, data))
+    out: list[str] = []
+    for rank, title, limit in ((0, "In its own file", 1), (1, "Used by", _USER_FILES), (2, "Uses", _USED_FILES)):
+        files = sorted(((path, rows) for (r, path), rows in groups.items() if r == rank),
+                       key=lambda item: (-len(item[1]), item[0]))
+        if not files:
+            continue
+        total = sum(len(rows) for _, rows in files)
+        if rank:
+            cut = f", {limit} listed ({all_hint} lists all)" if len(files) > limit else ""
+            out.append(f"{title}: {len(files)} file{'s' if len(files) > 1 else ''}, "
+                       f"{total} connection{'s' if total > 1 else ''}{cut}")
+        for path, rows in files[:limit]:
+            names = list(dict.fromkeys(str(G.nodes[nb].get("label", nb)) for nb, _ in rows))
+            shown = _NAMES if rank else 2 * _NAMES
+            text = ", ".join(sanitize_label(n) for n in names[:shown])
+            if len(names) > shown:
+                text += f" +{len(names) - shown}"
+            relations = sorted({str(d.get("relation") or "") for _, d in rows} - {""}) if rank else []
+            if any(str(d.get("confidence") or "EXTRACTED") != "EXTRACTED" for _, d in rows):
+                relations.append("some inferred")
+            tag = f" [{sanitize_label(', '.join(relations))}]" if relations else ""
+            if rank == 0:
+                out.append(f"{title}: {text}{tag}")
+                continue
+            # Lines are in the file that holds the relation: the user's.
+            lines = sorted({n for _, d in rows for n in edge_lines(d)}) if rank == 1 else []
+            where = ",".join(map(str, lines[:_LINES])) + (f"+{len(lines) - _LINES}" if len(lines) > _LINES else "")
+            out.append(f"  {sanitize_label(path) or '(no file)'}{':' + where if where else ''} {text}{tag}")
+    return out
+
+
+def _neighbors_by_file(G: Any, nid: Any, rel_filter: str = "") -> list[str]:
+    """``_neighbor_lines`` in short: see ``_connections_by_file``."""
+    pairs = [(nid, nb, nb) for nb in G.successors(nid)] + [(nb, nid, nb) for nb in G.predecessors(nid)]
+    return _connections_by_file(G, nid, [
+        ("out" if d.get("_src", tail) == nid else "in", nb, d)
+        for tail, head, nb in pairs for d in edge_datas(G, tail, head)
+        if rel_filter in str(d.get("relation", "")).lower()
+    ], "all=true")
+
+
 def _build_server(graph_path: str):
     """Build the configured low-level MCP Server (shared by every transport).
 
@@ -3557,13 +3618,15 @@ def _build_server(graph_path: str):
                 name="affected",
                 description=(
                     "Reverse traversal: list the nodes that would be impacted by changing a node "
-                    "(callers, importers, referencing files). Like `graphify affected`."
+                    "(callers, importers, referencing files). Like `graphify affected`: one line per "
+                    "file, with the real totals; `all` lists every node and line."
                 ),
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "target": {"type": "string", "description": "Node id, unique label, or file path"},
                         "depth": {"type": "integer", "default": 2, "description": "Reverse traversal depth"},
+                        "all": {"type": "boolean", "default": False, "description": "List every node and line (can be very long)"},
                         "relations": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -3606,13 +3669,17 @@ def _build_server(graph_path: str):
             ),
             types.Tool(
                 name="get_neighbors",
-                description="Get all direct neighbors of a node with edge details.",
+                description=(
+                    "Get the direct neighbors of a node, folded into one line per file when there are "
+                    "many; `all` gives each its own line with edge details."
+                ),
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "label": {"type": "string"},
                         "node_id": {"type": "string", "description": "Alias for label (node id)"},
                         "relation_filter": {"type": "string", "description": "Optional: filter by relation type"},
+                        "all": {"type": "boolean", "default": False, "description": "One line per connection"},
                         "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
                     },
                 },
@@ -3803,6 +3870,7 @@ def _build_server(graph_path: str):
         from graphify.affected import (
             DEFAULT_AFFECTED_RELATIONS,
             format_affected,
+            format_affected_files,
             resolve_seed_outcome,
         )
 
@@ -3825,6 +3893,11 @@ def _build_server(graph_path: str):
             if rivals:
                 return _ambiguity_message(G, target, rivals)
             return f"No unique node match for {target}"
+        assert G is not None and depth is not None
+        if not arguments.get("all"):
+            return format_affected_files(
+                G, seed, relations=relations or DEFAULT_AFFECTED_RELATIONS, depth=depth, all_hint="all=true",
+            )
         return format_affected(
             G,
             target,
@@ -3905,7 +3978,11 @@ def _build_server(graph_path: str):
         if err:
             return err
         lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
-        lines.extend(_neighbor_lines(G, nid, rel_filter))
+        listed = _neighbor_lines(G, nid, rel_filter)
+        if len(listed) > _PLAIN_CONNECTIONS and not arguments.get("all"):
+            lines[0] = f"{lines[0][:-1]} ({len(listed)}, by file):"
+            listed = _neighbors_by_file(G, nid, rel_filter)
+        lines.extend(listed)
         budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
         if err is not None:
             return err

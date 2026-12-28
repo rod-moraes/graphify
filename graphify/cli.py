@@ -2825,6 +2825,7 @@ def dispatch_command(cmd: str) -> None:
         from graphify.affected import (
             DEFAULT_AFFECTED_RELATIONS,
             format_affected,
+            format_affected_files,
             load_graph,
             resolve_seed_outcome,
         )
@@ -2924,7 +2925,13 @@ def dispatch_command(cmd: str) -> None:
                 depth=depth,
                 root=graph_root,
                 seed=seed,
-                max_indirect=None if "--all" in args else 20,
+            )
+            if "--all" in args
+            else format_affected_files(
+                graph,
+                seed,
+                relations=relations or DEFAULT_AFFECTED_RELATIONS,
+                depth=depth,
             )
         )
     elif cmd in ("god-nodes", "god_nodes"):
@@ -3399,7 +3406,9 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_explain_usage)
             return
-        from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node
+        from graphify.serve import (
+            _PLAIN_CONNECTIONS, _confidence_tag, _connections_by_file, _is_ambiguity_refusal, _resolve_single_node,
+        )
 
         label = sys.argv[2]
         graph_path = _default_graph_path()
@@ -3470,8 +3479,13 @@ def dispatch_command(cmd: str) -> None:
         if connections:
             print(f"\nConnections ({len(connections)}):")
             connections.sort(key=lambda c: G.degree(c[1]), reverse=True)
-            shown = connections if show_all else connections[:20]
-            for direction, nb, edata in shown:
+            if not show_all and len(connections) > _PLAIN_CONNECTIONS:
+                for line in _connections_by_file(G, nid, connections, "--all"):
+                    print(f"  {line}")
+                connections_listed = []
+            else:
+                connections_listed = connections
+            for direction, nb, edata in connections_listed:
                 rel = edata.get("relation", "")
                 conf = _confidence_tag(edata)
                 arrow = "-->" if direction == "out" else "<--"
@@ -3484,28 +3498,6 @@ def dispatch_command(cmd: str) -> None:
                 sfile = edata.get("source_file") or ""
                 at = f" {sfile}:{loc}" if loc else ""
                 print(f"  {arrow} {G.nodes[nb].get('label', nb)} [{rel}] [{conf}]{at}")
-            if len(connections) > len(shown):
-                remainder = connections[len(shown):]
-                print(f"  ... and {len(remainder)} more (--all lists all {len(connections)})")
-                # #2009: a bare count silently hides the answer on high-degree
-                # nodes ("who calls this, what's the impact?"). Group the cut
-                # connections by direction + file so their shape is visible
-                # without falling back to a repo-wide grep.
-                by_file: dict[tuple[str, str], int] = {}
-                for direction, _nb, edata in remainder:
-                    sfile = edata.get("source_file") or "(unknown file)"
-                    key = (direction, sfile)
-                    by_file[key] = by_file.get(key, 0) + 1
-                # Count desc, then (direction, file) so equal-count groups have a
-                # byte-stable order (not the degree-derived insertion order).
-                grouped = sorted(by_file.items(), key=lambda kv: (-kv[1], kv[0]))
-                print("  Grouped by file:")
-                for (direction, sfile), count in grouped[:20]:
-                    arrow = "-->" if direction == "out" else "<--"
-                    noun = "connection" if count == 1 else "connections"
-                    print(f"    {arrow} {sfile}: {count} {noun}")
-                if len(grouped) > 20:
-                    print(f"    ... and {len(grouped) - 20} more files")
         from graphify import querylog
         querylog.log_query(
             kind="explain",

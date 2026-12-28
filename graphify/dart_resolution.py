@@ -560,8 +560,8 @@ class _Body:
 
     def use_decl(self, decl: _Decl, mode: int, line: int):
         if decl.kind in _TYPE_KINDS and not decl.provider:
-            if mode != _RECEIVER:
-                self.note(decl.id, mode, line)
+            # `Foo.bar` names `Foo` as well as its member.
+            self.note(decl.id, mode, line)
             return ("C", decl, "")
         self.note(decl.id, mode, line)
         if decl.provider:
@@ -799,7 +799,9 @@ class _Body:
             got = target
         elif found is not None and found.kind in _TYPE_KINDS:
             made = found.raw["c"].get(ctor or "")
-            self.note(found.file.nodes[made[0] if made else found.index]["id"], _CALL, at)
+            self.note(found.id, _CALL, at)
+            if made:
+                self.note(found.file.nodes[made[0]]["id"], _CALL, at)
             got = ("I", found, tuple(self.r.type(self.file, t, self.env) for t in targs))
         for targ in targs:
             self.mention(targ)

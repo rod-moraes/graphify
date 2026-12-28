@@ -91,16 +91,38 @@ def test_tools_list_exposes_affected_and_seeds(mcp):
 
 def test_affected_lists_callers_of_a_symbol(mcp):
     client, headers = mcp
-    text = _call(client, headers, "affected", {"target": "helper()"}, 2)
+    text = _call(client, headers, "affected", {"target": "helper()", "all": True}, 2)
     assert text.startswith("Affected nodes for helper()")
     assert "run_app()" in text
+
+
+def test_affected_is_one_line_per_file_unless_asked_for_all(mcp):
+    client, headers = mcp
+    text = _call(client, headers, "affected", {"target": "helper()"}, 2)
+    assert text.splitlines() == ["helper() lib.py:L1", "Use it: 1 file", "app.py:3"]
+
+
+def test_get_neighbors_folds_many_by_file_unless_asked_for_all(tmp_path):
+    graph = {"directed": True, "nodes": [{"id": "hub", "label": "hub()", "source_file": "hub.py"}], "edges": []}
+    for n in range(12):
+        graph["nodes"].append({"id": f"c{n}", "label": f"c{n}()", "source_file": f"f{n % 2}.py"})
+        graph["edges"].append({"source": f"c{n}", "target": "hub", "relation": "calls", "confidence": "EXTRACTED",
+                               "source_file": f"f{n % 2}.py", "source_location": f"L{n + 1}"})
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    with TestClient(serve_mod._build_http_app(str(path), json_response=True), base_url="http://127.0.0.1") as client:
+        headers = _session(client)
+        short = _call(client, headers, "get_neighbors", {"label": "hub()"}, 2)
+        assert "Used by: 2 files, 12 connections" in short and "f0.py:1,3,5+3" in short
+        full = _call(client, headers, "get_neighbors", {"label": "hub()", "all": True}, 3)
+        assert full.count("  <-- c") == 12
 
 
 def test_affected_accepts_a_repo_relative_file_path(mcp):
     client, headers = mcp
     # Resolves through the graph root derived from <root>/graphify-out/graph.json,
     # the same rule as the CLI.
-    text = _call(client, headers, "affected", {"target": "lib.py"}, 2)
+    text = _call(client, headers, "affected", {"target": "lib.py", "all": True}, 2)
     assert text.startswith("Affected nodes for")
     assert "run_app()" in text
 
@@ -119,7 +141,7 @@ def test_affected_absolute_path_uses_the_shared_graph_root(tmp_path):
     with TestClient(app, base_url="http://127.0.0.1") as client:
         headers = _session(client)
         target = str(project / "lib.py")
-        text = _call(client, headers, "affected", {"target": target}, 2)
+        text = _call(client, headers, "affected", {"target": target, "all": True}, 2)
         assert text.startswith("Affected nodes for")
         assert "run_app()" in text
         seeded = _call(client, headers, "query_graph", {"question": "zzqx", "seeds": [target]}, 3)
@@ -186,8 +208,8 @@ def test_affected_without_any_graph_is_an_error_not_a_crash(tmp_path):
         text = _call(client, headers, "affected", {"target": "helper()"}, 2)
         assert text.startswith("Error executing affected")
         ok = _call(client, headers, "affected", {"target": "helper()", "project_path": str(project)}, 3)
-        assert ok.startswith("Affected nodes for helper()")
-        assert "run_app()" in ok
+        assert ok.startswith("helper()")
+        assert "app.py:3" in ok
 
 
 def test_mcp_tools_reject_malformed_numeric_arguments(mcp):
