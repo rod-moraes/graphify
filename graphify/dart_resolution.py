@@ -161,7 +161,8 @@ class _Resolver:
         self.edges: list[dict] = []
         self.inferred: dict[tuple, tuple | None] = {}
         self.fields: dict[tuple[int, str], str | None] = {}
-        self.foreign: set[str] | None = None
+        self.on_types: dict[int, list | None] = {}
+        self.dispatched: dict[tuple[str, str], dict] = {}  # (override, base): its edge
         # Instance members with a node, by name, and how many types declare each name.
         self.members: dict[str, list[tuple[_Decl, dict]]] = {}
         self.declared: dict[str, int] = {}
@@ -170,6 +171,10 @@ class _Resolver:
             alias for f in files for d in f.decls for alias in d.raw.get("alias") or ()}
         for file in files:
             for decl in file.decls:
+                for name, (index, _) in (decl.raw.get("c") or {}).items():
+                    field = decl.raw["m"].get(name)
+                    if field is not None and field[1] < 0:
+                        file.nodes[index]["shares_name_with_field"] = True
                 for name, record in (decl.raw.get("m") or {}).items():
                     if record[3]:
                         continue
@@ -362,37 +367,25 @@ class _Resolver:
                         d for n, d in target.public.items() if d.kind == "extension" and _allowed(n, combinators))
         return lib.visible
 
-    def only_extension(self, lib: _File, value: tuple | None, name: str) -> tuple | None:
-        """The extension member ``name`` must mean on a receiver whose type is
-        external or unknown: nothing else here declares the name, the library sees
-        the extension, the receiver's type does not rule it out, and no external
-        type is known to have a member of its own by that name."""
-        if self.declared.get(name) != 1 or name not in self.members:
-            return None
-        ext = self.members[name][0][0]
-        if (ext.kind != "extension" or ext not in self.extensions(lib) or not self.may_extend(ext, value)
-                or name in self.external_names()):
-            return None
-        return ("I", ext, tuple(None for _ in ext.tparams)), ext.raw["m"][name]
-
-    def external_names(self) -> set[str]:
-        """Names only an extension declares here that are used where it is not
-        seen: some external type has a member called the same."""
-        if self.foreign is None:
-            alone = {name: rows[0][0] for name, rows in self.members.items()
-                     if self.declared[name] == 1 and rows[0][0].kind == "extension"}
-            self.foreign = set()
-            for file in self.files if alone else ():
-                seen = self.extensions(file.library)
-                hidden = {name for name, ext in alone.items() if ext not in seen}
-                if hidden:
-                    for body in file.facts["bodies"]:
-                        accessed(body, hidden, self.foreign)
-        return self.foreign
+    def on_type(self, ext: _Decl) -> list | None:
+        """The type ``ext`` extends, with every ``typedef`` that names it replaced."""
+        key = id(ext.raw)
+        if key not in self.on_types:
+            ref, file = (ext.raw["on"] or [None])[0], ext.file
+            for _ in range(12):
+                if ref is None or ref[1] in ext.tparams:
+                    break
+                decl = self.lookup(file.library, ref[0], ref[1])
+                if decl is None or decl.kind != "alias" or decl.raw["t"] is None:
+                    break
+                given = dict(zip(decl.tparams, ref[2]))
+                ref, file = with_arguments(decl.raw["t"], given), decl.file
+            self.on_types[key] = ref
+        return self.on_types[key]
 
     def may_extend(self, ext: _Decl, value: tuple | None) -> bool:
         """False when ``ext`` is on a type ``value`` cannot have."""
-        on = ext.raw["on"][0] if ext.raw["on"] else None
+        on = self.on_type(ext)
         if value is None or on is None or on[1] in ext.tparams or on[1] in ("Object", "dynamic"):
             return True
         target = self.type(ext.file, on, dict.fromkeys(ext.tparams))
@@ -400,7 +393,7 @@ class _Resolver:
             return True
         if value[0] == "X":
             # An external type derives from nothing declared here.
-            return (target[0] == "X" and target[1] not in _FINAL_TYPES
+            return target[1] == value[1] or (target[0] == "X" and target[1] not in _FINAL_TYPES
                     and (value[1] not in _CORE_TYPES and not value[1].startswith("(")
                          or target[1] in _CORE_INTERFACES))
         return target[0] == "X" and target[1] not in _FINAL_TYPES
@@ -409,9 +402,9 @@ class _Resolver:
         names = {value[1] if value[0] == "X" else value[1].name}
         for ext in self.extensions(lib):
             record = ext.raw["m"].get(name)
-            if record is None or record[3] or not ext.raw["on"]:
+            on = self.on_type(ext)
+            if record is None or record[3] or on is None:
                 continue
-            on = ext.raw["on"][0]
             if on[1] in ext.tparams or not self.matches(value, on[1], names):
                 continue
             env = {}
@@ -534,7 +527,11 @@ class _Resolver:
                 if decl.kind in _TYPE_KINDS:
                     self.hierarchy(file, decl, uses)
             for (source, target), (relation, exact, lines) in uses.items():
-                self.edge(file, source, target, relation, lines, exact=exact)
+                dispatch = self.dispatched.get((source, target))
+                if dispatch is not None:  # an undirected graph keeps one edge per pair
+                    dispatch["override_uses_base"] = {"relation": relation, "lines": sorted(lines)}
+                else:
+                    self.edge(file, source, target, relation, lines, exact=exact)
             for index, see_also, _, macros in file.facts["docs"]:
                 source = file.nodes[index]["id"]
                 linked = {t for s, t in uses if s == source}
@@ -583,6 +580,8 @@ class _Resolver:
         for name, record in raw["m"].items():
             if record[3]:
                 continue
+            if record[1] >= 0 and self.overrides_outside(value, name):
+                file.nodes[record[1]]["overrides_outside"] = True
             if record[1] < 0:
                 base = self.overridden(value, name)
                 if base:
@@ -593,9 +592,23 @@ class _Resolver:
                 got = self.member(parent, name)
                 if got and got[1] and got[1][1] >= 0:
                     base = got[0][1]
-                    self.edge(file, base.file.nodes[got[1][1]]["id"], file.nodes[record[1]]["id"], "dispatches_to",
+                    source, target = base.file.nodes[got[1][1]]["id"], file.nodes[record[1]]["id"]
+                    self.edge(file, source, target, "dispatches_to",
                               [int(file.nodes[record[1]]["source_location"][1:])], exact=False)
+                    if source != target:
+                        self.dispatched[target, source] = self.edges[-1]
                     break
+
+    def overrides_outside(self, value: tuple, name: str) -> bool:
+        """Whether the member marked `@override` overrides one no file here declares."""
+        seen: set[int] = set()
+        while id(value[1].raw) not in seen and name in value[1].raw["ov"]:
+            seen.add(id(value[1].raw))
+            got = next((g for p in self.supertypes(value) if (g := self.member(p, name)) and g[1]), None)
+            if got is None:
+                return True
+            value = got[0]
+        return False
 
     def overridden(self, value: tuple, name: str) -> str | None:
         """The declaration that the plain field ``name`` of ``value``'s type
@@ -624,15 +637,13 @@ class _Resolver:
             self.mention(file, source, arg, env, uses)
 
 
-def accessed(outline: list, names: set[str], found: set[str]) -> None:
-    """Add to ``found`` the ``names`` that ``outline`` accesses as members."""
-    pending = [outline]  # no recursion: an outline nests deeper than its code
-    while pending:
-        part = pending.pop()
-        # A parameter called `m` is also a row of four, with a type or None third.
-        if len(part) == 4 and part[0] == "m" and isinstance(part[2], str) and part[2] in names:
-            found.add(part[2])
-        pending.extend(p for p in part if isinstance(p, list))
+def with_arguments(ref: list | None, given: dict) -> list | None:
+    """Type ``ref`` with the type parameters in ``given`` replaced."""
+    if ref is None:
+        return None
+    if not ref[0] and ref[1] in given:
+        return given[ref[1]]
+    return [ref[0], ref[1], [with_arguments(a, given) for a in ref[2]], ref[3]]
 
 
 def names_any(ref: list | None, names: list) -> bool:
@@ -696,19 +707,15 @@ class _Body:
             return
         note_use(self.uses, self.owner, target, "calls" if mode == _CALL else "references", exact, line)
 
-    def unknown(self, value: tuple | None, name: str, mode: int, line: int) -> tuple | None:
-        """A member no known type declares: link the one extension that fits, or
-        keep the use for whoever asks about a member of that name."""
-        only = self.r.only_extension(self.lib, value, name)
-        if only:
-            return self.use_member(only[0], only[1], mode, line, False)
+    def unknown(self, value: tuple | None, name: str, line: int) -> None:
+        """Keep the use of a member no known type declares for whoever asks about
+        a member of that name."""
         if self.quiet or name not in self.r.members:
-            return None
+            return
         extension = value is not None
         if extension and not any(d.kind == "extension" and self.r.may_extend(d, value) for d, _ in self.r.members[name]):
-            return None
+            return
         self.unresolved.setdefault((name, extension), set()).add(line)
-        return None
 
     def mention(self, ref: list | None) -> None:
         if not self.quiet and ref is not None:
@@ -807,7 +814,8 @@ class _Body:
     def access(self, value: tuple | None, name: str, mode: int, line: int, exact: bool = False):
         """The value of ``value.name``, noting the declaration it names."""
         if value is None or value[0] == "X" and (value[1] in ("dynamic", "Object") or value[1] in self.r.type_names):
-            return self.unknown(None, name, mode, line)
+            self.unknown(None, name, line)
+            return None
         kind = value[0]
         if kind == "P":
             decl = self.r.lookup(self.lib, value[1], name)
@@ -827,8 +835,15 @@ class _Body:
                 if got and got[1]:
                     return self.use_member(got[0], got[1], mode, line, True)
             return None
-        if kind == "F" and name == "call":
-            return value
+        if kind == "F":
+            if name == "call":
+                return value
+            extended = self.r.extension_member(self.lib, ("X", "Function", (value[1],)), name)
+            if extended:
+                return self.use_member(extended[0], extended[1], mode, line, False)
+            if name not in _OBJECT_MEMBERS:
+                self.unknown(None, name, line)
+            return None
         if kind not in "IX":
             return None
         got = self.r.member(value, name)
@@ -848,9 +863,9 @@ class _Body:
         if core:
             return ("X", core, ())
         external = self.r.external(value)
-        found = self.unknown(value if external else None, name, mode, line)
-        if found or not external or not self.r.gives_external(value):
-            return found
+        self.unknown(value if external else None, name, line)
+        if not external or not self.r.gives_external(value):
+            return None
         # What an extension declared here gives is not external.
         return None if any(d.kind == "extension" for d, _ in self.r.members.get(name, ())) else _OPAQUE
 
@@ -925,7 +940,7 @@ class _Body:
             args, self.expected(got, types, args) or self.hints(callee, base, types))
         if got is None or got is _OPAQUE:
             if got is None and callee[0] == "lo":
-                self.unknown(None, "call", _CALL, line)
+                self.unknown(None, "call", line)
             return self.external_call(callee, base, got, types, returned, first, closed)
         if got[0] == "E":
             return self.external_made(got[1], types, first, closed)

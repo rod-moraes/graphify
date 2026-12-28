@@ -216,6 +216,7 @@ class _FileExtractor:
             "decls": self.decls, "bodies": self.bodies, "docs": self.docs,
         }
         self.scopes: list[dict[str, int]] = []
+        self.arrows: dict[int, dict[str, int]] = {}  # closure node: the scope of its body
         self.tests = 0  # type tests seen, to know which statements hold one
         self.casts = 0
         self.slots = 0
@@ -431,6 +432,7 @@ class _FileExtractor:
         """Expressions among ``children``, gluing selectors to what they follow."""
         out: list = []
         skip = 0
+        before = None  # what the last of ``out`` was read from
         for at, child in enumerate(children):
             kind = child.type
             if at < skip:
@@ -439,10 +441,11 @@ class _FileExtractor:
                 got, skip = self.split_call(children, at)
                 if got is not None:
                     out.append(got)
+                    before = None
                     continue
             if kind in _SELECTORS:
                 if out:
-                    out[-1] = self.select(out[-1], child)
+                    out[-1] = self.inside(out[-1], before, child)
                 else:
                     out.extend(self.seq(child.children))
                 continue
@@ -451,7 +454,24 @@ class _FileExtractor:
             got = self.expr(child)
             if got is not None:
                 out.append(got)
+                before = child
         return out
+
+    def inside(self, base: list, node, selector) -> list:
+        """Apply ``selector`` to ``base``, the outline of ``node``. After a closure
+        the grammar leaves `() => a.b()` as `(() => a).b()`: it belongs to the body."""
+        if node is not None and node.type == "function_expression" and base[0] == "fn" and base[3]:
+            body = node.child_by_field_name("body")
+            self.scopes.append(self.arrows.get(node.id, {}))
+            base[3] = self.inside(base[3], body.named_children[-1], selector)
+            self.scopes.pop()
+            return base
+        if node is not None and node.type == "assignment_expression" and base[0] in ("=", "s"):
+            holder, at = (base, 2) if base[0] == "=" else (base[1], -1)
+            if holder and holder[at]:
+                holder[at] = self.inside(holder[at], node.named_children[-1], selector)
+            return base
+        return self.select(base, selector)
 
     def one(self, children: list) -> list | None:
         got = self.seq(children)
@@ -793,7 +813,7 @@ class _FileExtractor:
     x_switch_statement_default = x_block
 
     def x_function_expression(self, node):
-        return self.closure(node.child_by_field_name("parameters"), node.child_by_field_name("body"))
+        return self.closure(node.child_by_field_name("parameters"), node.child_by_field_name("body"), node.id)
 
     def x_local_function_declaration(self, node):
         lambda_node = node.children[0] if node.children else None
@@ -804,7 +824,7 @@ class _FileExtractor:
         slot = self.declare(self.text(name))
         return ["d", slot, None, self.closure(signature, lambda_node.child_by_field_name("body"))]
 
-    def closure(self, signature, body) -> list:
+    def closure(self, signature, body, key: int = 0) -> list:
         self.scopes.append({})
         try:
             ops: list = []
@@ -822,7 +842,7 @@ class _FileExtractor:
             value = self.body(body, ops)
             return ["fn", params, ops, value, returns]
         finally:
-            self.scopes.pop()
+            self.arrows[key] = self.scopes.pop()
 
     def body(self, node, ops: list) -> list | None:
         """Append a function body's statements to ``ops``; return an arrow's value."""
@@ -1101,6 +1121,9 @@ class _FileExtractor:
                     label, colon = None, False
                 elif child.type == ":":
                     colon = True
+                elif child.type == "relational_operator" and label:  # `x: > 3`
+                    fields.append([label, ["l", []], self.line(child)])
+                    label = None
                 elif child.type == "identifier":
                     label = self.text(child)
                 elif child.type.endswith("_pattern"):
@@ -1279,6 +1302,7 @@ class _FileExtractor:
 
     def begin(self) -> None:
         self.scopes = [{}]
+        self.arrows = {}
         self.slots = 0
 
     def end(self, decl: int, owner: int, static: bool, tparams: list[str], ops: list, value=None) -> int:
@@ -1461,7 +1485,7 @@ class _FileExtractor:
         decl: dict = {
             "n": name or "", "k": _TYPE_DECLS[node.type], "i": index, "tp": tparams, "sup": sup,
             "mix": [m for m in mixes if m], "imp": [m for m in implements if m],
-            "on": [o for o in on if o], "l": line, "m": {}, "c": {},
+            "on": [o for o in on if o], "l": line, "m": {}, "c": {}, "ov": [],
             "alias": self.alias_names(annotations, name or "", False),
         }
         self.decls.append(decl)
@@ -1503,6 +1527,7 @@ class _FileExtractor:
                     names.append(self.declared_name(child) or "")
         groups = self.groups(owner, [n for n in names if n])
         members, ctors = decl["m"], decl["c"]
+        overrides = decl["ov"]
         for unit, node, annotations in flat:
             body = next((c for c in unit if c.type == "function_body"), None)
             holder = next((c for c in unit if c.type in ("method_signature", "declaration")), node)
@@ -1543,10 +1568,15 @@ class _FileExtractor:
                     label = f".{name}" if accessor else f".{name}()"
                     index = self.node(owner, "method", name, label, self.line(node), groups)
                 self.attach_doc(index, doc)
+                if self.is_override(annotations):
+                    overrides.append(name)
                 returns, tparams, where, params = self.callable(node, body, annotations, at, index, static)
                 self.bodies_tparams(where, decl["tp"])
                 if known is None or kind == "getter_signature":
                     members[name] = ["g" if accessor else "m", index, returns, static, where, tparams, params]
+
+    def is_override(self, annotations: list) -> bool:
+        return any("".join(self.text(a).split()) == "@override" for a in annotations)
 
     def bodies_tparams(self, where: int, outer: list[str]) -> None:
         if where >= 0 and outer:
@@ -1643,3 +1673,5 @@ class _FileExtractor:
                 where = self.end(at, index if index >= 0 else owner, static or not late, decl["tp"], ops,
                                  self.one(var.children[1:]))
                 decl["m"][name] = ["f", index, declared, static, where]
+                if self.is_override(annotations):
+                    decl["ov"].append(name)

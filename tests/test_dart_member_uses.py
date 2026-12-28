@@ -103,19 +103,74 @@ def test_a_type_test_holds_just_where_dart_says(tmp_path: Path, body: str, runs:
 SPELL = "extension InkSpelling on Ink { String spelled() => ''; }\nextension Room on BuildContext { int get nooks => 1; }\n"
 
 
-def test_an_extension_with_the_only_member_of_that_name_is_linked(tmp_path: Path) -> None:
+def test_an_extension_is_linked_only_on_the_type_it_extends(tmp_path: Path) -> None:
     graph = _graph(tmp_path, {
         "lib/spell.dart": SPELL,
         "lib/use.dart": """\
             import 'spell.dart';
             final a = Inks.blue.spelled();
-            class Page extends StatelessWidget {
-              Widget build(c) => Foo(build: (context) => Text(context.nooks), other: c.nooks);
-            }
+            String b(Ink ink) => ink.spelled();
+            String c(Paint other) => other.spelled();
+            String d(dynamic any) => any.spelled();
+            final e = Foo(build: (context) => Text(context.nooks));
         """,
     })
-    assert _links(graph, "InkSpelling.spelled") == [(2, "INFERRED")]
-    assert _links(graph, "Room.nooks") == [(4, "INFERRED")]
+    assert _links(graph, "InkSpelling.spelled") == [(3, "INFERRED")]
+    assert _answer(graph, "InkSpelling.spelled")[-1] == "lib/use.dart:2,4,5"  # may use it
+    assert _links(graph, "Room.nooks") == [(6, "INFERRED")]
+
+
+@pytest.mark.parametrize(("typedef", "use"), [
+    ("typedef Deck = ({int size, String name});", "f(Deck d) => d.path;"),
+    ("typedef Deck = ({int size, String name});\nFuture<Deck> open() async => (size: 1, name: '');",
+     "f() async { final d = await open(); d.path; }"),
+    ("typedef Deck = List<int>;", "f(Deck d) => d.path;"),
+    ("typedef Deck = List<int>;", "f(List<int> d) => d.path;"),
+    ("typedef Deck = Map<String, dynamic>;", "f(Deck d) => d.path;"),
+    ("typedef Deck = String;", "f() => 'x'.path;"),
+    ("typedef Deck = void Function(int);", "f(Deck d) => d.path;"),
+    ("typedef Pile = List<int>;\ntypedef Deck = Pile;", "f(Pile d) => d.path;"),
+])
+def test_an_extension_on_a_typedef_is_one_on_the_type_it_names(tmp_path: Path, typedef: str, use: str) -> None:
+    graph = _graph(tmp_path, {
+        "lib/deck.dart": f"{typedef}\nextension DeckPath on Deck {{ String get path => ''; }}\n"
+                         "extension Other on Uri { String get path => ''; }\n",
+        "lib/use.dart": f"import 'deck.dart';\n{use}\n",
+    })
+    assert _links(graph, "DeckPath.path") == [(2, "INFERRED")]
+    assert _links(graph, "Other.path") == []
+
+
+def test_a_generic_typedef_hands_its_argument_to_the_extension(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/shapes.dart": SHAPES + "typedef Fleet<E> = List<E>;\n"
+                                    "extension Lead<T> on Fleet<T> { T get lead => first; }\n",
+        "lib/use.dart": "import 'shapes.dart';\nvoid f(List<Raft> all) => all.lead.sail();\n",
+    })
+    assert _links(graph, "Raft.sail") == [(2, "INFERRED")]
+
+
+def test_a_member_of_a_function_is_a_use(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/twice.dart": "extension Twice on int Function() { int twice() => 2; }\nclass Coin { int flip() => 1; }\n",
+        "lib/use.dart": "import 'twice.dart';\nint one() => 1;\nfinal a = one.twice();\nfinal b = one.flip();\n",
+    })
+    assert _links(graph, "Twice.twice") == [(3, "INFERRED")]
+    assert _answer(graph, "Coin.flip") == ["May use it (receiver type not found): 1 file", "lib/use.dart:4"]
+
+
+@pytest.mark.parametrize("use", [
+    "final a = () => Mint.make()..['k'] = 1;",
+    "final a = run(x: () => Mint.make(size: 1)..['k'] = null);",
+    "Function? m; void f() { run(() => m = () => Mint.make()); }",
+    "final a = (Mint make) => make.again(make)..['k'] = 1;",
+])
+def test_what_follows_a_closure_belongs_to_its_body(tmp_path: Path, use: str) -> None:
+    graph = _graph(tmp_path, {
+        "lib/mint.dart": "class Mint { static Map make({int? size}) => {}; Map again(Mint m) => {}; }\n",
+        "lib/use.dart": f"import 'mint.dart';\n{use}\n",
+    })
+    assert [line for line, _ in _links(graph, "Mint.again" if ".again" in use else "Mint.make")] == [2]
 
 
 def test_that_extension_is_not_linked_where_it_cannot_apply(tmp_path: Path) -> None:
@@ -165,17 +220,6 @@ def test_an_external_receiver_leaves_the_extension_a_candidate(tmp_path: Path) -
     assert _links(graph, "Look.font") == _links(graph, "Font.body") == []
     assert _answer(graph, "Look.font")[1:] == _answer(graph, "Font.body")[1:] == ["lib/use.dart:2,3"]
     assert _answer(graph, "Theme.font")[1:] == ["lib/use.dart:3"]
-
-
-def test_a_name_external_types_also_have_is_not_taken_for_the_extension_s(tmp_path: Path) -> None:
-    graph = _graph(tmp_path, {
-        "lib/room.dart": "extension Room on BuildContext { double get padding => 1; }\n",
-        "lib/use.dart": "import 'room.dart';\nfinal a = MediaQuery.of(1).padding;\n"
-                        "double f(BuildContext context) => context.padding;\n",
-        "lib/unseen.dart": "double f(EdgeBox box) => box.padding;\nint g({List<int>? m}) => [1].map((int m) => m).first;\n",
-    })
-    assert _links(graph, "Room.padding") == [(3, "INFERRED")]
-    assert "lib/use.dart:2" in _answer(graph, "Room.padding")
 
 
 def test_a_known_external_receiver_is_no_use_of_a_class_member(tmp_path: Path) -> None:
@@ -288,3 +332,11 @@ def test_the_cli_shows_possible_uses(many: Path, monkeypatch: pytest.MonkeyPatch
         assert "May use it (receiver type not found): 13 files, 3 listed (--all lists all)" in short
         assert short.count("lib/loose") == 2
         assert full.count("lib/loose") == 12
+
+
+def test_a_relational_pattern_uses_the_member_it_tests(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/a.dart": "class Coin { int get worth => 1; }\n",
+        "lib/use.dart": "import 'a.dart';\nvoid f(Object o) {\n  if (o case Coin(worth: > 3)) {}\n}\n",
+    })
+    assert _links(graph, "Coin.worth") == [(3, "INFERRED")]
