@@ -126,7 +126,7 @@ class _Resolver:
         self.files = files
         self.by_path = {f.path: f for f in files}
         self.packages: dict[str, tuple[str, str] | None] = {}
-        self.package_roots: dict[str, str] = {}
+        self.package_roots: dict[str, set[str]] = {}
         self.edges: list[dict] = []
         self.inferred: dict[tuple, tuple | None] = {}
 
@@ -153,8 +153,13 @@ class _Resolver:
     def target(self, file: _File, uri: str) -> _File | None:
         if uri.startswith("package:"):
             name, _, rest = uri[len("package:"):].partition("/")
-            root = self.package_roots.get(name)
-            return self.by_path.get(f"{root}/lib/{rest}") if root else None
+            roots = self.package_roots.get(name, set())
+            if len(roots) > 1:
+                # Two packages of one name (an app and its copy): a file means its
+                # own. From a third package nothing tells them apart.
+                own = self.package_of(os.path.dirname(file.path))
+                roots = {own[1].replace("\\", "/").rstrip("/")} if own and own[0] == name else set()
+            return next((self.by_path.get(f"{root}/lib/{rest}") for root in roots), None)
         if ":" in uri.split("/", 1)[0]:
             return None
         directory = os.path.dirname(file.path).replace("\\", "/")
@@ -172,7 +177,7 @@ class _Resolver:
         for file in self.files:
             package = self.package_of(os.path.dirname(file.path))
             if package:
-                self.package_roots.setdefault(package[0], package[1].replace("\\", "/").rstrip("/"))
+                self.package_roots.setdefault(package[0], set()).add(package[1].replace("\\", "/").rstrip("/"))
         named = {f.facts["library"]: f for f in self.files if f.facts["library"]}
         for file in self.files:
             for uri, line in file.facts["parts"]:
@@ -477,6 +482,7 @@ class _Body:
         self.quiet = 1 if quiet else 0
         self.slots: dict[int, tuple | None] = {}
         self.promoted: dict[str, tuple | None] = {}
+        self.tested: list[tuple[dict, Any, Any]] = []  # what each type test replaced
         self.cascade: list = []
 
     def run(self) -> None:
@@ -770,9 +776,11 @@ class _Body:
         for i, (_, slot, declared, _named) in enumerate(e[1]):
             self.slots[slot] = (self.r.type(self.file, declared, self.env) if declared
                                 else hints[i] if i < len(hints) else None)
+        mark = len(self.tested)
         for op in e[2]:
             self.ev(op)
         got = self.ev(e[3])
+        self.forget(mark)
         return ("F", self.r.type(self.file, e[4], self.env) if e[4] else got, None, None)
 
     def create(self, e, mode):
@@ -832,10 +840,80 @@ class _Body:
         return base
 
     def choose(self, e, mode):
+        mark = len(self.tested)
         for item in e[1]:
             self.ev(item)
-        first, second = self.ev(e[2]), self.ev(e[3])
+        first = self.ev(e[2])
+        self.forget(mark)
+        self.assume_failed(e[1])
+        second = self.ev(e[3])
+        self.forget(mark)
         return first or second
+
+    def branch(self, e, mode):
+        mark = len(self.tested)
+        for op in (*e[1], *e[2]):
+            self.ev(op)
+        self.forget(mark)
+        self.assume_failed(e[1])
+        for op in e[3]:
+            self.ev(op)
+        if not e[4]:
+            self.forget(mark)
+        return None
+
+    def either(self, e, mode):
+        mark = len(self.tested)
+        for item in e[1]:
+            held = len(self.tested)
+            self.ev(item)
+            self.forget(held)
+            self.assume_failed([item])  # the next operand runs only then
+        self.forget(mark)
+        return _BOOL
+
+    def scoped(self, e, mode):
+        mark = len(self.tested)
+        got = self.ev(e[1], mode)
+        self.forget(mark)
+        return got
+
+    def narrow(self, subject: list | None, got: tuple | None) -> None:
+        if not (got and got[0] == "I" and subject):
+            return
+        if subject[0] == "lo":
+            store: dict = self.slots
+        elif subject[0] == "id":
+            store = self.promoted
+        else:
+            return
+        self.tested.append((store, subject[1], store.get(subject[1], self)))
+        store[subject[1]] = got
+
+    def forget(self, mark: int) -> None:
+        """Undo the type tests made since ``mark``."""
+        while len(self.tested) > mark:
+            store, key, before = self.tested.pop()
+            if before is self:
+                store.pop(key, None)
+            else:
+                store[key] = before
+
+    def assume_failed(self, condition: list) -> None:
+        """Narrow by a condition known to be false: `x is! B`, `!(x is B)`, or
+        an `||` holding one."""
+        for op in condition if len(condition) == 1 else ():
+            if op[0] == "is" and op[3]:
+                self.narrow(op[1], self.r.type(self.file, op[2], self.env))
+            elif op[0] == "not" and op[1][0] == "is" and not op[1][3]:
+                self.narrow(op[1][1], self.r.type(self.file, op[1][2], self.env))
+            elif op[0] == "or":
+                for item in op[1]:
+                    self.assume_failed([item])
+
+    def refute(self, e, mode):
+        self.scoped(e, mode)
+        return _BOOL
 
     def cast(self, e, mode):
         self.ev(e[1])
@@ -845,12 +923,8 @@ class _Body:
     def test(self, e, mode):
         self.ev(e[1])
         self.mention(e[2])
-        got = self.r.type(self.file, e[2], self.env)
-        if got and got[0] == "I" and e[1]:
-            if e[1][0] == "lo":
-                self.slots[e[1][1]] = got
-            elif e[1][0] == "id":
-                self.promoted[e[1][1]] = got
+        if not e[3]:
+            self.narrow(e[1], self.r.type(self.file, e[2], self.env))
         return _BOOL
 
     def type_mention(self, e, mode):
@@ -929,5 +1003,6 @@ _EVALUATORS = {
     "m": _Body.member, "c": _Body.call, "n": _Body.create, "aw": _Body.await_, "ix": _Body.index,
     "cs": _Body.cascade_, "if": _Body.choose, "as": _Body.cast, "is": _Body.test,
     "t": _Body.type_mention, "fn": _Body.closure, "x": _Body.literal, "s": _Body.several,
+    "br": _Body.branch, "or": _Body.either, "not": _Body.refute, "sc": _Body.scoped,
     "nv": _Body.silent, "d": _Body.declare, "it": _Body.iterate, "pa": _Body.match, "pi": _Body.match_each,
 }

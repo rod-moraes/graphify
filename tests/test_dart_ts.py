@@ -153,6 +153,69 @@ def test_a_relative_import_stops_at_the_package_root(tmp_path: Path) -> None:
     assert ("room.dart", "lamp.dart") in graph.edges("imports", "imports_from")
 
 
+def test_two_packages_of_one_name_keep_to_their_own_files(tmp_path: Path) -> None:
+    paths = []
+    for root in ("one", "two"):
+        paths += _write(tmp_path / root, {
+            "lib/lamp.dart": "class Lamp {}\n",
+            "lib/room.dart": "import 'package:shop/lamp.dart';\nfinal lamp = Lamp();\n",
+        })
+    paths += _write(tmp_path / "third", {
+        "pubspec.yaml": "name: third\n",
+        "lib/shop.dart": "import 'package:shop/lamp.dart';\nfinal lamp = Lamp();\n",
+    })
+    result = extract(paths, cache_root=tmp_path, root=tmp_path)
+    where = {n["id"]: n["source_file"] for n in result["nodes"]}
+    crossed = {(where[e["source"]], where[e["target"]]) for e in result["edges"]
+               if where[e["source"]] != where[e["target"]]}
+    assert crossed == {("one/lib/room.dart", "one/lib/lamp.dart"), ("two/lib/room.dart", "two/lib/lamp.dart")}
+
+
+@pytest.mark.parametrize("body, linked", [
+    ("if (x is B) x.run();", True),
+    ("if (x is B && x.run()) return;", True),
+    ("if (x is! B) return; x.run();", True),
+    ("if (x is! B || !x.run()) return;", True),
+    ("if (!(x is B)) { throw x; } x.run();", True),
+    ("if (x is! B) { print(x); } else { x.run(); }", True),
+    ("final ok = x is! B ? false : x.run();", True),
+    ("final all = [if (x is B) x.run()];", True),
+    ("while (x is B) { x.run(); }", True),
+    ("if (x is! B) x.run();", False),
+    ("if (x is B) { print(x); } x.run();", False),
+    ("if (x is! B) { print(x); } x.run();", False),
+    ("if (x is B || x.run()) return;", False),
+    ("final ok = x is B ? true : x.run();", False),
+    ("final ok = x is B; x.run();", False),
+    ("while (x is B) {} x.run();", False),
+])
+@pytest.mark.parametrize("subject", ["parameter", "field"])
+def test_a_type_test_holds_only_where_it_was_proven(tmp_path: Path, body: str, linked: bool, subject: str) -> None:
+    head = "void go(dynamic x) {" if subject == "parameter" else "class Go { dynamic x; void go() {"
+    tail = "}" if subject == "parameter" else "} }"
+    graph = _Graph(tmp_path, {
+        "lib/b.dart": "class B { bool run() => true; }\n",
+        "lib/go.dart": f"import 'b.dart';\n{head} {body} {tail}\n",
+    })
+    runs = [e for e in graph.result["edges"] if e["relation"] == "calls" and graph.name(e["target"]) == "b.dart:.run()"]
+    assert bool(runs) == linked
+
+
+def test_a_syntax_error_that_loses_a_declaration_is_reported(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    broken = "class Kept {}\n\nclass Torn {\n  void a( {\n    if (\n  }\n\nclass Lost {\n  int b() => 1;\n}\n"
+    graph = _Graph(tmp_path, {"lib/broken.dart": broken})
+    assert "Lost" not in graph.labels()
+    assert "lib/broken.dart (error region at line 3" in capsys.readouterr().err
+
+
+def test_a_syntax_error_that_loses_nothing_is_not_reported(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    graph = _Graph(tmp_path, {"lib/odd.dart": "class Kept {\n  int a() => 1 +;\n}\n\nclass Also {}\n"})
+    assert {"Kept", "Also", ".a()"} <= set(graph.labels())
+    assert "syntax errors" not in capsys.readouterr().err
+
+
 def test_parts_share_the_library_scope(tmp_path: Path) -> None:
     g = _Graph(tmp_path, {
         "lib/cart.dart": CART,
@@ -367,6 +430,15 @@ def test_affected_takes_a_class_name_alone(tmp_path: Path) -> None:
     assert ("use.dart:run()", "L3") in hits
     seed, rivals = resolve_seed_outcome(graph, "Item")
     assert seed is None and len(rivals) == 2
+
+
+def test_the_regex_fallback_is_announced_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(dart_ts, "_load_language", lambda: None)
+    monkeypatch.setattr(dart_ts, "_FALLBACK_TOLD", False)
+    for name in ("one", "two"):
+        _Graph(tmp_path / name, {"lib/a.dart": "class A {}\n"})
+    assert capsys.readouterr().err.count("Install the `dart` extra") == 1
 
 
 def test_without_the_grammar_the_regex_extractor_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

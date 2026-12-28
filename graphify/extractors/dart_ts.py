@@ -25,7 +25,10 @@ Expressions are kept as small tagged lists, evaluated by the resolver:
     ["c", expr, targs, args, line]  call; args are [label or None, expr, line]
     ["n", type, ctor, args, line] const / new object expression
     ["aw", e] ["ix", e, [e]] ["cs", e, [e]] ["if", [e], a, b]
-    ["as", e, type] ["is", e, type] ["t", type]
+    ["as", e, type] ["is", e, type, negated] ["t", type]
+    ["or", [e]] ["not", e]        conditions, for what a failed test proves
+    ["br", [cond], [then], [else], leaves]   if; leaves: `then` never falls through
+    ["sc", e]                     e, whose type tests hold no further
     ["fn", params, ops, value, return type]
     ["x", name, targs, [e]]       a literal of a core type
     ["nv", e]                     e's value only: its names are noted elsewhere
@@ -39,6 +42,7 @@ A type is ``[prefix, name, [type arguments], line]``.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -49,20 +53,48 @@ from graphify.ids import normalize_id
 
 _LANG = None
 _LANG_TRIED = False
+_LANG_ERROR = ""
+_FALLBACK_TOLD = False
 
 
 def _load_language():
     """The Dart grammar, or ``None`` without the optional language pack."""
-    global _LANG, _LANG_TRIED
+    global _LANG, _LANG_TRIED, _LANG_ERROR
     if not _LANG_TRIED:
         _LANG_TRIED = True
         try:
             from tree_sitter_language_pack import get_language
 
             _LANG = get_language("dart")
-        except Exception:
-            _LANG = None
+        except ImportError:
+            _LANG_ERROR = "tree-sitter-language-pack is not installed"
+        except Exception as exc:
+            _LANG_ERROR = f"the Dart grammar failed to load ({type(exc).__name__})"
     return _LANG
+
+
+def warn_without_grammar() -> None:
+    """Say once per process that Dart is going through the regex extractor."""
+    global _FALLBACK_TOLD
+    if _FALLBACK_TOLD or _load_language() is not None:
+        return
+    _FALLBACK_TOLD = True
+    print(
+        f"  warning: {_LANG_ERROR or 'no Dart grammar'}, so .dart files go through the less precise "
+        "regex extractor. Install the `dart` extra for links between files.",
+        file=sys.stderr, flush=True,
+    )
+
+
+# Declarations a reader sees at the left margin (or, for a method, one indent
+# in), to tell which ones a syntax error swallowed.
+_VISIBLE_DECLARATION_RE = re.compile(
+    r"^(?:(?:abstract|sealed|base|interface|final|mixin)[ ]+)*"
+    r"(?:class|mixin|enum|extension[ ]+type|extension|typedef)[ ]+(?!on\b)([A-Za-z_$][\w$]*)"
+    r"|^(?:[ ]{2})?(?!return\b|await\b|throw\b|else\b|new\b|case\b|const\b)"
+    r"[A-Za-z_$][\w$<>?,. ]*[ ]([a-z_$][\w$]*)\([^;{}]*\)[ ]*(?:async[*]?[ ]*|sync[*][ ]*)?(?:\{|=>)",
+    re.MULTILINE,
+)
 
 
 def extract_dart(path: Path) -> dict:
@@ -105,6 +137,15 @@ def _parse(source: bytes, language):
         if fixed != text:
             tree = parser.parse(fixed)
     return tree.root_node
+
+
+# A type test made here says nothing about the statement after it. An `if` is
+# not listed: `if (x is! B) return;` proves something about what follows.
+_TEST_SCOPES = frozenset({
+    "block", "expression_statement", "local_variable_declaration", "return_statement", "while_statement",
+    "do_statement", "for_statement", "assert_statement", "switch_statement", "yield_statement",
+    "switch_statement_case", "switch_expression_case", "switch_statement_default",
+})
 
 
 def _id_part(name: str) -> str:
@@ -162,6 +203,7 @@ class _FileExtractor:
             "decls": self.decls, "bodies": self.bodies, "docs": self.docs,
         }
         self.scopes: list[dict[str, int]] = []
+        self.tests = 0  # type tests seen, to know which statements hold one
         self.slots = 0
 
     # --- helpers --------------------------------------------------------------
@@ -462,6 +504,14 @@ class _FileExtractor:
 
     def expr(self, node) -> list | None:
         kind = node.type
+        if kind in _TEST_SCOPES:
+            before = self.tests
+            got = self.plain(node)
+            return ["sc", got] if got and self.tests != before else got
+        return self.plain(node)
+
+    def plain(self, node) -> list | None:
+        kind = node.type
         handler = getattr(self, "x_" + kind, None)
         if handler is not None:
             return handler(node)
@@ -547,6 +597,9 @@ class _FileExtractor:
                 got = self.find_type(child.children, extra)
                 if got:
                     base = [tag, base, got]
+                    if tag == "is":
+                        self.tests += 1
+                        base.append(any(c.type == "is_operator" and c.child_count > 1 for c in child.children))
                 if extra:
                     base = ["cs", base, extra]
         return base
@@ -556,6 +609,14 @@ class _FileExtractor:
 
     def x_type_test_expression(self, node):
         return self._typed(node, "type_test", "is")
+
+    def x_logical_or_expression(self, node):
+        return ["or", self.seq(node.children)]
+
+    def x_unary_expression(self, node):
+        value = self.one(node.children)
+        negated = bool(node.children) and self.text(node.children[0]) == "!"
+        return ["not", value] if negated and value else value
 
     def _creation(self, node):
         kids = node.children
@@ -811,11 +872,28 @@ class _FileExtractor:
     def x_if_statement(self, node):
         self.scopes.append({})
         try:
-            return ["s", self.matching(node.children, None)]
+            kids = [c for c in node.children if c.type not in ("comment", "documentation_comment")]
+            close = next((i for i, c in enumerate(kids) if c.type == ")"), None)
+            if close is None:
+                return ["s", self.matching(kids, None)]
+            other = next((i for i in range(close, len(kids)) if kids[i].type == "else"), len(kids))
+            condition = self.matching(kids[:close], None)
+            then = kids[close + 1:other]
+            return ["br", condition, self.seq(then), self.seq(kids[other + 1:]), bool(then) and self.leaves(then[-1])]
         finally:
             self.scopes.pop()
 
     x_if_element = x_if_statement
+
+    @staticmethod
+    def leaves(node) -> bool:
+        """Whether control never reaches what follows ``node``."""
+        while node.type in ("block", "expression_statement"):
+            named = [c for c in node.children if c.is_named and c.type != "comment"]
+            if not named:
+                return False
+            node = named[-1]
+        return node.type in ("return_statement", "throw_expression", "break_statement", "continue_statement")
 
     def matching(self, children: list, subject) -> list:
         """Expressions among ``children``, binding each pattern against the
@@ -924,7 +1002,20 @@ class _FileExtractor:
         if match:
             row = self.source.count(b"\n", 0, match.start()) + match[0].count(b"\n")
             self.attach_doc(0, self.doc_above(row))
-        return {"nodes": self.nodes, "edges": self.edges, "dart_facts": self.facts}
+        out = {"nodes": self.nodes, "edges": self.edges, "dart_facts": self.facts}
+        line = self.swallowed() if self.root.has_error else 0
+        if line:
+            out["parse_errors"] = {"first_error_line": line, "multiline_error": True}
+        return out
+
+    def swallowed(self) -> int:
+        """The line of the first declaration a syntax error kept out, or 0."""
+        known = {n["label"].strip(".()") for n in self.nodes}
+        text = self.source.decode("utf-8", errors="replace")
+        for match in _VISIBLE_DECLARATION_RE.finditer(text):
+            if (match[1] or match[2]) not in known:
+                return text.count("\n", 0, match.start()) + 1
+        return 0
 
     def units(self, children: list) -> list[list]:
         """Split a flat child list into declarations.

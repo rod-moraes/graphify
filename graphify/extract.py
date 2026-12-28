@@ -83,7 +83,7 @@ from graphify.extractors.csharp import (
     is_csharp_constructor_node,
     is_csharp_explicit_interface_node,
 )
-from graphify.extractors.dart_ts import extract_dart  # noqa: F401
+from graphify.extractors.dart_ts import extract_dart, warn_without_grammar  # noqa: F401
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm  # noqa: F401
 from graphify.extractors.elixir import extract_elixir  # noqa: F401
 from graphify.extractors.erlang import extract_erlang, resolve_erlang_remote_calls  # noqa: F401
@@ -14793,6 +14793,8 @@ def extract(
     # to nothing but the file node — with no other signal. Neither warning
     # above fires (nodes exist, no error marker), so surface it explicitly,
     # naming the error region's line so the user can find the construct.
+    if any(p.suffix == ".dart" for p in paths):
+        warn_without_grammar()
     _syntax_error_files: list[tuple[str, int | None]] = []
     for i, _p in enumerate(paths):
         _res = per_file[i] or {}
