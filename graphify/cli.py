@@ -2578,7 +2578,7 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_query_usage)
             return
-        from graphify.serve import _QUERY_NO_MATCH, _is_ambiguity_refusal, _query_graph_text
+        from graphify.serve import DEFAULT_QUERY_BUDGET, _QUERY_NO_MATCH, _is_ambiguity_refusal, _query_graph_text
         from graphify.security import sanitize_label
         from networkx.readwrite import json_graph
         from graphify import querylog
@@ -2746,7 +2746,7 @@ def dispatch_command(cmd: str) -> None:
         except (ValueError, OSError) as exc:
             print(f"warning: ignoring project settings in {graph_root / RC_FILENAME}: {exc}", file=sys.stderr)
             project_settings = {}
-        effective_budget = budget if budget is not None else project_settings.get("query_budget", 2000)
+        effective_budget = budget if budget is not None else project_settings.get("query_budget", DEFAULT_QUERY_BUDGET)
         effective_depth = depth if depth is not None else project_settings.get("query_depth", 2)
         effective_demote_docs = (
             demote_docs_flag

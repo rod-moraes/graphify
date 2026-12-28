@@ -152,7 +152,7 @@ def test_given_seed_renders_first_and_survives_truncation():
     """A seed given with --seed reaches the renderer as a seed (seeds=start_nodes), so it is the first NODE line and
     is still shown when the token budget cuts the output."""
     G = _star_with_answer()
-    text = _query_graph_text(G, "hub", mode="bfs", depth=2, token_budget=40, seeds=["answer"])
+    text = _query_graph_text(G, "hub", mode="bfs", depth=2, token_budget=30, seeds=["answer"])
     assert "Start (given): ['CompanySpacingGate']" in text
     node_lines = [line for line in text.splitlines() if line.startswith("NODE ")]
     assert node_lines and "CompanySpacingGate" in node_lines[0], "the given seed must render first"

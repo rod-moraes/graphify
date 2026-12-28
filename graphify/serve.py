@@ -8,7 +8,7 @@ import sys
 import unicodedata
 import warnings
 from array import array
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 import threading
 from typing import NamedTuple
@@ -397,6 +397,7 @@ _QUERY_STOPWORDS = frozenset({
     "porque", "por", "para", "funciona", "está", "están", "hay",
     # Portuguese
     "qual", "quais", "quando", "onde", "são", "estão", "tem", "uma", "não",
+    "fica", "ficam", "dos", "nas", "nos", "pelo", "pela",
     # Italian
     "perché", "cosa", "quale", "quali", "dove", "funziona", "sono", "che",
     "della",
@@ -449,6 +450,11 @@ _ATTRIBUTE_MATCH_BONUS = 0.75
 # it by how small the qualifier is so `public.f()` (one token) is trusted more
 # than `a.b.c.d.f()`.
 _QUALIFIED_MATCH_BONUS = 500.0
+# `query` only: two or more of the question's words found as whole words of one
+# identifier or of its file's name ("audio mixer" -> FancyAudioMixer). Same
+# scale as the per-term exact tier, whose lone hit on a one-word label (`audio`)
+# coverage scaling already dampens below it.
+_WORDS_MATCH_BONUS = 1000.0
 _QUALIFIED_MAX_TOKENS = 4
 # Separators that start a new segment of a qualified name.
 _QUALIFIER_SEPARATORS = r"\.{1,}|::|/|\\|:|@"
@@ -533,6 +539,20 @@ def _flatten_attr_text(val, parts: list[str]) -> None:
         parts.append(str(val))
 
 
+def _word_stem(word: str) -> str:
+    """``word`` without its plural ending, so "kettles" finds `Kettle`."""
+    if len(word) > 5 and word.endswith("oes"):
+        return word[:-3] + "ao"
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
+def _identifier_words(text: str) -> frozenset[str]:
+    """The stemmed words an identifier or file name is made of."""
+    return frozenset(
+        _word_stem(w.lower()) for w in _CAMEL_WORD_RE.findall(_strip_diacritics(text).replace("_", " "))
+    )
+
+
 def _node_attributes_text(data: dict) -> tuple[str, str]:
     """The node's `attributes` key-value pairs normalized and tokenized for search."""
     attrs = data.get("attributes")
@@ -574,6 +594,8 @@ class _NodeFields(NamedTuple):
     attr_norm: str
     attr_tokens: str
     label_len: int
+    label_words: frozenset[str]
+    file_words: frozenset[str]
 
 
 def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
@@ -589,6 +611,7 @@ def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
     if cached is not None and cached[0] == n:
         return cached[1]
     fields: dict[str, _NodeFields] = {}
+    file_words: dict[str, frozenset[str]] = {}
     for nid, data in G.nodes(data=True):
         raw_label = data.get("label") or ""
         label = raw_label if isinstance(raw_label, str) else str(raw_label)
@@ -598,6 +621,9 @@ def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
         nid_str = nid if isinstance(nid, str) else str(nid)
         nid_lower = nid_str.lower()
         attr_norm, attr_tokens = _node_attributes_text(data)
+        if source_file not in file_words:
+            name = source_file.replace("\\", "/").rsplit("/", 1)[-1]
+            file_words[source_file] = _identifier_words(name.split(".", 1)[0])
         fields[nid] = _NodeFields(
             norm_label=norm_label,
             bare_label=norm_label.rstrip("()"),
@@ -610,6 +636,8 @@ def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
             attr_norm=attr_norm,
             attr_tokens=attr_tokens,
             label_len=len(label or nid_str),
+            label_words=_identifier_words(label),
+            file_words=file_words[source_file],
         )
     G.graph["_node_fields_cache"] = (n, fields)
     return fields
@@ -707,13 +735,17 @@ def _node_rationale_text(data: dict) -> str:
     """The node's `rationale` attribute normalized like a label (diacritics
     folded, lower-cased) for substring matching. Semantic cleanup writes it as
     one string (several sources joined with blank lines); an extractor may hand
-    over a list — join it. Missing or empty -> "" so callers can `if rationale`.
+    over a list — join it. A declaration's own documentation (`doc`, from
+    dartdoc) is the same kind of prose and joins it. Missing or empty -> "" so callers can `if rationale`.
     """
     raw = data.get("rationale")
-    if not raw:
-        return ""
     if isinstance(raw, (list, tuple)):
         raw = " ".join(str(part) for part in raw if part)
+    doc = data.get("doc")
+    if isinstance(doc, str) and doc:
+        raw = f"{raw}\n\n{doc}" if raw else doc
+    if not raw:
+        return ""
     return _strip_diacritics(str(raw)).lower()
 
 
@@ -942,6 +974,7 @@ def _score_query(
     *,
     collect_per_term_seeds: bool,
     path_weight=None,
+    match_words: bool = False,
 ) -> _QueryScores:
     """Single-pass combined scorer that optionally also records the best seed
     for each normalized query token.
@@ -1030,6 +1063,7 @@ def _score_query(
     )
     node_fields = _node_fields(G)
     degrees, _hub = _degree_data(G)
+    stems = {t: _word_stem(t) for t in norm_terms}
     for nid, data in node_iter:
         f = node_fields[nid]
         norm_label = f.norm_label
@@ -1174,6 +1208,12 @@ def _score_query(
                         best_by_term[t] = (key, nid)
         if tiered:
             score += tiered * (matched / n_terms) ** 2
+        if match_words and n_terms > 1:
+            in_label = [t for t in scoring_terms if stems[t] in f.label_words]
+            in_file = [t for t in scoring_terms if stems[t] in f.file_words and t not in in_label]
+            if in_label and len(in_label) + len(in_file) > 1:
+                words = sum(idf.get(t, 1.0) for t in in_label) + sum(idf.get(t, 1.0) for t in in_file) / 2
+                score += _WORDS_MATCH_BONUS * words * (len(in_label) + len(in_file) / 2) / n_terms
         score *= weight
         if score > 0:
             scored.append((score, nid))
@@ -1647,6 +1687,15 @@ def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
     return {ids[i] for i in visited}, [(ids[u], ids[v]) for u, v in edges_seen]
 
 
+# Tokens a `query` answer may take when neither the call nor `.graphifyrc`
+# (`query_budget`) says. The best matches come first and a cut answer names the
+# budget that shows everything, so the default pays for the first screen only.
+DEFAULT_QUERY_BUDGET = 1000
+
+# Non-seed nodes of one file listed before the next matched file gets its turn.
+_NODES_PER_FILE = 3
+
+
 def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None) -> str:
     """Render subgraph as text, cutting at token_budget (approx 3 chars/token).
 
@@ -1709,7 +1758,16 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             return (fr, -sc, dist.get(n, 1 << 30), -degrees[n], str(n))
 
         seed_hits = sorted(seed_hits, key=_order)
-        ordered = seed_hits + sorted(nodes - seed_set, key=_order)
+        # A few nodes of every matched file before the rest of any of them: one
+        # large class must not spend the budget the next-best files need.
+        first: list[str] = []
+        rest: list[str] = []
+        per_file: Counter[str] = Counter()
+        for n in sorted(nodes - seed_set, key=_order):
+            f = str(G.nodes[n].get("source_file") or "")
+            per_file[f] += 1
+            (first if scores.get(n, 0.0) > 0 and per_file[f] <= _NODES_PER_FILE else rest).append(n)
+        ordered = seed_hits + first + rest
     else:
         ordered = seed_hits + sorted(
             nodes - seed_set,
@@ -1778,11 +1836,14 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             if len(attrs_summary) > 200:
                 attrs_summary = attrs_summary[:197] + "..."
             attrs_suffix = f" attrs={{{sanitize_label(attrs_summary)}}}"
+        # A community's number means nothing to the reader; its name does.
+        name = d.get("community_name")
+        community = f" community={sanitize_label(str(name))}" if name else ""
         line = (
             f"NODE {sanitize_label(d.get('label', nid))} "
             f"[src={sanitize_label(str(d.get('source_file', '')))} "
-            f"loc={sanitize_label(str(d.get('source_location', '')))} "
-            f"community={sanitize_label(str(d.get('community_name') or d.get('community', '')))}"
+            f"loc={sanitize_label(str(d.get('source_location', '')))}"
+            f"{community}"
             f"{learning_suffix}"
             f"{attrs_suffix}]"
         )
@@ -2108,6 +2169,7 @@ def _query_graph_text(
         terms,
         collect_per_term_seeds=True,
         path_weight=_query_path_weight(terms, demote_docs=demote_docs),
+        match_words=True,
     )
     # Relational-intent verbs ("calls", "uses", ...) describe the relation the
     # question asks about, not a symbol to seed from; drop them from the
@@ -2772,7 +2834,11 @@ def _ambiguity_message(G: nx.Graph, label: str, rivals: list[str]) -> str:
         repo = G.nodes[r].get("repo")
         return f"{repo}/{source}" if several_repos and repo and source else source
 
-    listing = "\n".join(f"  {where(r) or r}\n    id: {r}" for r in rivals)
+    def line(r: str) -> str:
+        at = G.nodes[r].get("source_location")
+        return f" {at}" if at and where(r) else ""
+
+    listing = "\n".join(f"  {where(r) or r}{line(r)}\n    id: {r}" for r in rivals)
     # The example names the matched node's own label: echoing the query would
     # nest a path-scoped one (`index.ts::foo()`) behind a second path.
     symbol = G.nodes[rivals[0]].get("label") or label
@@ -3463,7 +3529,7 @@ def _build_server(graph_path: str):
                         "mode": {"type": "string", "enum": ["bfs", "dfs"], "default": "bfs",
                                  "description": "bfs=broad context, dfs=trace a specific path"},
                         "depth": {"type": "integer", "default": 3, "description": "Traversal depth (1-6)"},
-                        "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
+                        "token_budget": {"type": "integer", "default": DEFAULT_QUERY_BUDGET, "description": "Max output tokens"},
                         "context_filter": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -3684,7 +3750,7 @@ def _build_server(graph_path: str):
         depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
         if err is not None:
             return err
-        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        budget, err = _safe_int_arg(arguments, "token_budget", DEFAULT_QUERY_BUDGET, min_val=1)
         if err is not None:
             return err
         context_filter = arguments.get("context_filter")
