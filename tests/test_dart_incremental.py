@@ -32,12 +32,24 @@ def _write(root: Path, files: dict[str, str]) -> None:
         path.write_text(textwrap.dedent(text), encoding="utf-8")
 
 
-def _cli(root: Path, out: Path, command: str) -> dict[str, set[str]]:
+# Runs the CLI as another release would: its own version, no Dart grammar.
+_OTHER = """
+import sys
+from graphify import __main__, cache
+from graphify.extractors import dart_ts
+cache._EXTRACTOR_VERSION = "0.0.1"
+dart_ts._load_language = lambda: None
+sys.argv[0] = "graphify"
+__main__.main()
+"""
+
+
+def _cli(root: Path, out: Path, command: str, run: tuple[str, ...] = ("-m", "graphify")) -> dict[str, set[str]]:
     env = {k: v for k, v in os.environ.items() if "API_KEY" not in k and not k.startswith("GRAPHIFY_")}
     env.update(GRAPHIFY_BACKEND="none", GRAPHIFY_OUT=str(out / "graphify-out"), GRAPHIFY_NO_AUTO_REFRESH="1",
                PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONHASHSEED="0")
     argv = ["extract", str(root), "--code-only", "--out", str(out)] if command == "extract" else ["update", str(root)]
-    done = subprocess.run([sys.executable, "-m", "graphify", *argv, "--no-cluster"], env=env,
+    done = subprocess.run([sys.executable, *run, *argv, "--no-cluster"], env=env,
                           cwd=root, text=True, capture_output=True, timeout=60)
     assert done.returncode == 0, done.stdout + done.stderr
     graph = json.loads((out / "graphify-out/graph.json").read_text(encoding="utf-8"))
@@ -71,6 +83,36 @@ def test_an_incremental_run_equals_a_fresh_one(tmp_path: Path, command: str) -> 
         assert now == _cli(root, tmp_path / f"cold{n}", command), step
         assert now != before, step
         before = now
+
+
+@pytest.mark.parametrize("command", ["extract", "update"])
+@pytest.mark.parametrize("built_with", ["extract", "update"])
+def test_another_extractor_s_graph_is_rebuilt(tmp_path: Path, built_with: str, command: str) -> None:
+    root = tmp_path / "src"
+    _write(root, {
+        "lib/cart.dart": CART,
+        "lib/use.dart": "import 'cart.dart';\nint run(Cart cart) => cart.total();\n",
+    })
+    warm = tmp_path / "warm"
+    before = _cli(root, warm, built_with, ("-c", _OTHER))
+    now = _cli(root, warm, command)
+    assert now != before
+    assert now == _cli(root, tmp_path / "cold", command)
+
+
+def test_a_change_list_does_not_mix_two_extractors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from graphify import cache, watch
+
+    asked = []
+    _write(tmp_path, {"lib/cart.dart": CART, "lib/use.dart": "import 'cart.dart';\nfinal cart = Cart.empty();\n"})
+    monkeypatch.setattr(cache, "_EXTRACTOR_VERSION", "0.0.1")
+    assert watch._rebuild_code(tmp_path, no_cluster=True)
+    monkeypatch.setattr(cache, "_EXTRACTOR_VERSION", "0.0.2")
+    real = watch._built_by_other_extractor
+    monkeypatch.setattr(watch, "_built_by_other_extractor", lambda out: asked.append(real(out)) or asked[-1])
+    for _ in range(2):
+        assert watch._rebuild_code(tmp_path, changed_paths=[tmp_path / "lib/use.dart"], no_cluster=True)
+    assert asked == [True, False]
 
 
 def test_a_dart_change_takes_every_dart_file_from_the_cache(tmp_path: Path) -> None:

@@ -5353,6 +5353,9 @@ def dispatch_command(cmd: str) -> None:
             files_by_type = {}
         elif incremental_mode:
             print(f"[graphify extract] incremental scan of {target}")
+            from graphify.watch import _built_by_other_extractor
+
+            other_extractor = _built_by_other_extractor(graphify_out)
             detection = _detect_incremental(
                 target,
                 manifest_path=str(manifest_path),
@@ -5371,6 +5374,13 @@ def dispatch_command(cmd: str) -> None:
             deleted_files = list(detection.get("deleted_files", []))
             excluded_files = list(detection.get("excluded_files", []))
             unchanged_total = sum(len(v) for v in detection.get("unchanged_files", {}).values())
+            if other_extractor:
+                print(
+                    "[graphify extract] the graph was built by another graphify version or "
+                    "grammar set; re-extracting all code"
+                )
+                unchanged_total -= len(detection.get("unchanged_files", {}).get("code", []))
+                code_files = [Path(p) for p in files_by_type.get("code", [])]
             saved_graph = _read_graph_for_extraction(existing_graph_path)
             # #1909: derive the prune set from the existing graph itself, not
             # just the manifest. A file that became excluded without ever

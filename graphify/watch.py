@@ -3363,6 +3363,31 @@ def _extractor_epoch() -> str:
     return f"v{_EXTRACTOR_VERSION}-s{_AST_CACHE_SCHEMA}-g{_grammar_fingerprint()}"
 
 
+def _built_by_other_extractor(out: Path) -> bool:
+    """Whether the graph in ``out`` came from another graphify or grammar set.
+
+    An unchanged file then still has a different extraction, so a run that only
+    looks at changed files would keep the old graph, or mix the two. Needs
+    evidence, the stamp of the last rebuild or an AST cache left only by the
+    other extractor, and must be asked before anything opens the AST cache:
+    opening it removes the other extractor's entries.
+    """
+    if not (out / "graph.json").is_file():
+        return False
+    epoch = _extractor_epoch()
+    try:
+        stamp = json.loads((out / _BUILD_STATE_NAME).read_text(encoding="utf-8"))
+        if isinstance(stamp, dict) and stamp.get("epoch", epoch) != epoch:
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        built = {p.name for p in (out / "cache" / "ast").iterdir() if p.is_dir() and p.name.startswith("v")}
+    except OSError:
+        return False
+    return bool(built) and epoch not in built
+
+
 def _scan_digest(detected: dict) -> str:
     """Fingerprint of WHICH files the scan covers, not what they contain (#4740).
 
@@ -3897,12 +3922,19 @@ def _rebuild_code_inner(
         # #4923: honour the scope the graph was built with. Without this a
         # `--code-only` graph silently grows doc nodes on the next hook rebuild.
         _code_only = _read_build_code_only(out)
+        other_extractor = _built_by_other_extractor(out)
         detected = detect(
             watch_path, follow_symlinks=follow_symlinks,
             extra_excludes=_persisted_excludes or None,
             gitignore=_gitignore_enabled,
         )
         code_files = [Path(f) for f in detected['files']['code']]
+        if other_extractor:
+            print(
+                "[graphify watch] The graph was built by another graphify version or grammar set; "
+                "rebuilding all of it."
+            )
+            changed_paths = None
 
         # #3511: `graphify extract` has surfaced files it saw but could not
         # classify since #1692; this update/watch rebuild path never did,
@@ -3970,7 +4002,8 @@ def _rebuild_code_inner(
         # None — the full path. "No rows" means the baseline is unknown, and the
         # only safe reading of unknown is "do the work"; `detect_incremental`
         # makes the same call for `graphify extract` (#1925).
-        if incremental and changed_paths is None and not force and (out / "graph.json").is_file():
+        if (incremental and not other_extractor and changed_paths is None and not force
+                and (out / "graph.json").is_file()):
             manifest = load_manifest(str(out / "manifest.json"), root=watch_root)
             if manifest:
                 resolution_inputs = detected.get("resolution_inputs") or []
