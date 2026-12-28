@@ -27,10 +27,12 @@ Expressions are kept as small tagged lists, evaluated by the resolver:
     ["aw", e] ["ix", e, [e]] ["cs", e, [e]] ["if", [e], a, b]
     ["as", e, type] ["is", e, type, negated] ["t", type]
     ["or", [e]] ["not", e]        conditions, for what a failed test proves
-    ["br", [cond], [then], [else], leaves]   if; leaves: `then` never falls through
+    ["br", [cond], [then], [else], leaves, else leaves]   if; leaves: `then` never falls through
     ["sc", e]                     e, whose type tests hold no further
     ["fn", params, ops, value, return type]
     ["x", name, targs, [e]]       a literal of a core type
+    ["rec", name, [e]]            a record literal; see ``record_name``
+    ["=", e, e]                   assignment to a variable
     ["nv", e]                     e's value only: its names are noted elsewhere
     ["s", [e]]                    anything else: evaluated, no value
     ["d", slot, type, e]          local declaration
@@ -146,9 +148,12 @@ def _parse(source: bytes, language):
 # not listed: `if (x is! B) return;` proves something about what follows.
 _TEST_SCOPES = frozenset({
     "block", "expression_statement", "local_variable_declaration", "return_statement", "while_statement",
-    "do_statement", "for_statement", "assert_statement", "switch_statement", "yield_statement",
+    "for_statement", "assert_statement", "switch_statement", "yield_statement",
     "switch_statement_case", "switch_expression_case", "switch_statement_default",
 })
+
+
+_PLAIN_STATEMENTS = frozenset({"expression_statement", "local_variable_declaration"})
 
 
 def _id_part(name: str) -> str:
@@ -165,6 +170,11 @@ _SELECTORS = frozenset({
     "argument_part", "cascade_section",
 })
 _TYPE_STARTS = frozenset({"type_identifier", "function_type", "record_type", "void_type"})
+_BINARY = frozenset({
+    "logical_or_expression", "logical_and_expression", "equality_expression", "relational_expression",
+    "additive_expression", "multiplicative_expression", "bitwise_or_expression", "bitwise_and_expression",
+    "bitwise_xor_expression", "shift_expression", "if_null_expression",
+})
 _LITERALS = {
     "decimal_integer_literal": "int", "hex_integer_literal": "int",
     "decimal_floating_point_literal": "double", "true": "bool", "false": "bool",
@@ -207,6 +217,7 @@ class _FileExtractor:
         }
         self.scopes: list[dict[str, int]] = []
         self.tests = 0  # type tests seen, to know which statements hold one
+        self.casts = 0
         self.slots = 0
 
     # --- helpers --------------------------------------------------------------
@@ -302,13 +313,15 @@ class _FileExtractor:
             return ["", "Function", parts, line], i
         if kind == "record_type":
             fields: list = []
+            names: list[str] = []
             for field in self.descend(node, {"record_type_field", "typed_identifier"}):
                 kids = field.children
                 for j, kid in enumerate(kids):
                     if kid.type in _TYPE_STARTS:
                         fields.append(self.take_type(kids, j, extra)[0])
+                        names.append(self.text(kids[-1]) if field.type == "typed_identifier" else "")
                         break
-            return ["", "()", fields, line], i
+            return ["", self.record_name(names), fields, line], i
         prefix, name = "", self.text(node)
         if i + 1 < len(children) and children[i].type == "." and children[i + 1].type == "type_identifier":
             prefix, name = name, self.text(children[i + 1])
@@ -320,6 +333,12 @@ class _FileExtractor:
         if i < len(children) and children[i].type == "nullable_type":
             i += 1
         return [prefix, name, args, line], i
+
+    @staticmethod
+    def record_name(names: list[str]) -> str:
+        """The name a record type goes by: its fields', `$1` on for those without."""
+        count = iter(range(1, len(names) + 1))
+        return "(" + ",".join(name or f"${next(count)}" for name in names) + ")"
 
     @staticmethod
     def descend(node, kinds: set[str]) -> list:
@@ -411,8 +430,16 @@ class _FileExtractor:
     def seq(self, children: list) -> list:
         """Expressions among ``children``, gluing selectors to what they follow."""
         out: list = []
-        for child in children:
+        skip = 0
+        for at, child in enumerate(children):
             kind = child.type
+            if at < skip:
+                continue
+            if kind == "relational_expression":
+                got, skip = self.split_call(children, at)
+                if got is not None:
+                    out.append(got)
+                    continue
             if kind in _SELECTORS:
                 if out:
                     out[-1] = self.select(out[-1], child)
@@ -480,9 +507,64 @@ class _FileExtractor:
                 base = ["cs", base, mentions]
         return base
 
+    def split_call(self, elements: list, at: int) -> tuple[list | None, int]:
+        """The call that starts at ``elements[at]``, and where it ends.
+
+        Among the elements of a list or of an argument list, `Foo<A, B>(x: 1)`
+        parses as two comparisons, `Foo < A` and `B > (x: 1)`.
+        """
+        def parts(node) -> list:
+            return [c for c in node.children if c.type not in ("comment", "documentation_comment")]
+
+        head = parts(elements[at])
+        if [c.type for c in head[-2:]] != ["relational_operator", "identifier"] or self.text(head[-2]) != "<":
+            return None, 0
+        targs = [["", self.text(head[-1]), [], self.line(head[-1])]]
+        for i in range(at + 1, len(elements)):
+            node = elements[i]
+            if node.type in (",", "comment", "documentation_comment"):
+                continue
+            if node.type == "identifier":
+                targs.append(["", self.text(node), [], self.line(node)])
+                continue
+            tail = parts(node) if node.type == "relational_expression" else []
+            if ([c.type for c in tail[:2]] != ["identifier", "relational_operator"] or self.text(tail[1]) != ">"
+                    or len(tail) < 3 or tail[2].type not in ("record_literal", "parenthesized_expression")):
+                break
+            targs.append(["", self.text(tail[0]), [], self.line(tail[0])])
+            got = ["c", self.one(head[:-2]), targs, self.fields(tail[2]), self.line(tail[0])]
+            for child in tail[3:]:
+                if child.type in _SELECTORS:
+                    got = self.select(got, child)
+            return got, i + 1
+        return None, 0
+
+    def fields(self, node) -> list:
+        """The parenthesized ``node``, a record or a single value, as ``arguments`` gives them."""
+        groups = [c.children for c in node.children if c.type == "record_field"] or [node.children]
+        out: list = []
+        for group in groups:
+            label = next((c for c in group if c.type == "label"), None)
+            value = self.one([c for c in group if c.type != "label"])
+            if value is not None or label is not None:
+                out.append([self.text(label).rstrip(": \n") if label is not None else None, value,
+                            self.line(group[0])])
+        return out
+
     def arguments(self, node) -> list:
         out: list = []
-        for child in node.children:
+        values = [c.children[-1] if c.type in ("argument", "named_argument") and c.children else c
+                  for c in node.children]
+        skip = 0
+        for at, child in enumerate(node.children):
+            if at < skip:
+                continue
+            if values[at].type == "relational_expression":
+                got, skip = self.split_call(values, at)
+                if got is not None:
+                    name = child.children[0] if child.type == "named_argument" else None
+                    out.append([self.text(name).rstrip(": \n") if name is not None else None, got, self.line(child)])
+                    continue
             if child.type == "named_argument":
                 label = None
                 rest = []
@@ -508,13 +590,19 @@ class _FileExtractor:
     def expr(self, node) -> list | None:
         kind = node.type
         if kind in _TEST_SCOPES:
-            before = self.tests
+            before = self.tests, self.casts
             got = self.plain(node)
-            return ["sc", got] if got and self.tests != before else got
+            # `x as B;` proves its point for what follows the statement.
+            ends = self.tests != before[0] or self.casts != before[1] and kind not in _PLAIN_STATEMENTS
+            return ["sc", got] if got and ends else got
         return self.plain(node)
 
     def plain(self, node) -> list | None:
         kind = node.type
+        if kind in _BINARY:
+            got = self.loose_conditional(node)
+            if got:
+                return got
         handler = getattr(self, "x_" + kind, None)
         if handler is not None:
             return handler(node)
@@ -572,9 +660,35 @@ class _FileExtractor:
 
     x_spread_element = x_pair
 
+    def x_record_literal(self, node):
+        fields = self.fields(node)
+        return ["rec", self.record_name([label or "" for label, _, _ in fields]), [value for _, value, _ in fields]]
+
+    def x_assignment_expression(self, node):
+        kids = [c for c in node.children if c.type not in ("comment", "documentation_comment")]
+        at = next((i for i, c in enumerate(kids) if c.type == "="), 0)
+        target = self.one(kids[:at]) if at else None
+        if target is None or target[0] not in ("lo", "id"):
+            return self.one(kids)
+        return ["=", target, self.one(kids[at + 1:])]
+
     def x_await_expression(self, node):
         inner = self.one(node.children)
         return ["aw", inner] if inner else None
+
+    def loose_conditional(self, node) -> list | None:
+        """`a || b ? c : d`, which parses as `a || (b ? c : d)`, put right."""
+        left = []
+        while node.type in _BINARY and node.children:
+            left.append((node.type, node.children[:-1]))
+            node = node.children[-1]
+        if node.type != "conditional_expression":
+            return None
+        whole = self.x_conditional_expression(node)
+        for kind, kids in reversed(left):
+            held = [*self.seq(kids), *whole[1]]
+            whole[1] = [["or", held]] if kind == "logical_or_expression" else held
+        return whole
 
     def x_conditional_expression(self, node):
         parts: list[list] = [[], [], []]
@@ -600,8 +714,9 @@ class _FileExtractor:
                 got = self.find_type(child.children, extra)
                 if got:
                     base = [tag, base, got]
+                    self.casts += tag == "as"
+                    self.tests += tag == "is"
                     if tag == "is":
-                        self.tests += 1
                         base.append(any(c.type == "is_operator" and c.child_count > 1 for c in child.children))
                 if extra:
                     base = ["cs", base, extra]
@@ -651,7 +766,7 @@ class _FileExtractor:
         kids = [c for c in node.children if c.type not in ("comment", "documentation_comment")]
         inner = kids[0] if kids else None
         if (inner is not None and inner.type == "relational_expression" and len(kids) > 2
-                and self.text(kids[1]) == ">" and kids[2].type == "parenthesized_expression"):
+                and self.text(kids[1]) == ">" and kids[2].type in ("parenthesized_expression", "record_literal")):
             low = inner.children
             at = next((i for i, c in enumerate(low) if c.type == "relational_operator"), 0)
             if at and self.text(low[at]) == "<" and [c.type for c in low[at + 1:]] == ["identifier"]:
@@ -661,7 +776,7 @@ class _FileExtractor:
                     waits = True
                     callee = callee[1]
                 targ = ["", self.text(low[-1]), [], self.line(low[-1])]
-                args = [[None, e, 0] for e in self.seq(kids[2].children)]
+                args = self.fields(kids[2])
                 got = ["c", callee, [targ], args, self.line(low[-1])]
                 rest = kids[3:]
                 if waits and not rest:
@@ -843,6 +958,16 @@ class _FileExtractor:
         ops.append(["it", self.declare(self.text(name)), declared, source])
         return ops[0] if len(ops) == 1 else ["s", ops]
 
+    def x_do_statement(self, node):
+        # The body runs before anything after it, so its tests outlive it, unless
+        # a jump can skip them.
+        before = self.tests
+        got: list = []
+        for child in node.children:
+            got.extend(self.block(child.children) if child.type == "block" else self.seq([child]))
+        jumps = self.descend(node, {"break_statement", "continue_statement"})
+        return ["sc", ["s", got]] if jumps and self.tests != before else ["s", got]
+
     def x_try_statement(self, node):
         out: list = []
         caught = None
@@ -882,7 +1007,9 @@ class _FileExtractor:
             other = next((i for i in range(close, len(kids)) if kids[i].type == "else"), len(kids))
             condition = self.matching(kids[:close], None)
             then = kids[close + 1:other]
-            return ["br", condition, self.seq(then), self.seq(kids[other + 1:]), bool(then) and self.leaves(then[-1])]
+            rest = kids[other + 1:]
+            return ["br", condition, self.seq(then), self.seq(rest), bool(then) and self.leaves(then[-1]),
+                    bool(rest) and self.leaves(rest[-1])]
         finally:
             self.scopes.pop()
 
@@ -896,6 +1023,11 @@ class _FileExtractor:
             if not named:
                 return False
             node = named[-1]
+        if node.type == "try_statement":
+            blocks = [c for c in node.children if c.type == "block"]
+            last = next((c for c in node.children if c.type == "finally_clause"), None)
+            return (all(_FileExtractor.leaves(b) for b in blocks) and bool(blocks)
+                    or last is not None and _FileExtractor.leaves(last.children[-1]))
         return node.type in ("return_statement", "throw_expression", "break_statement", "continue_statement")
 
     def matching(self, children: list, subject) -> list:
@@ -922,19 +1054,21 @@ class _FileExtractor:
         condition = node.child_by_field_name("condition")
         subject = self.one([condition]) if condition is not None else None
         out = [subject] if subject else []
-        value = None
         quiet = ["nv", subject] if subject else None
         cases = self.descend(node, {"switch_statement_case", "switch_statement_default", "switch_expression_case"})
+        arms = []
         for case in cases:
             self.scopes.append({})
             got = self.matching(case.children, quiet)
             self.scopes.pop()
-            if case.type == "switch_expression_case" and got and value is None:
-                value = got.pop()
-                out.extend(got)
-            else:
-                out.extend(got)
-        return ["if", out, value, None]
+            value = got.pop() if case.type == "switch_expression_case" and got else None
+            if got or value:
+                arms.append((got, value))
+        # Each arm's tests end with it; the value is that of the first arm with one.
+        chain: list | None = None
+        for got, value in reversed(arms):
+            chain = ["if", [], ["if", got, value, None], chain]
+        return ["if", out, chain, None]
 
     x_switch_statement = x_switch_expression = _switch
 
@@ -961,20 +1095,23 @@ class _FileExtractor:
                 declared, at = self.take_type(kids, 0, extra)
             fields: list = []
             label = None
+            colon = False
             for child in kids[at:]:
                 if child.type == ",":
-                    label = None
+                    label, colon = None, False
+                elif child.type == ":":
+                    colon = True
                 elif child.type == "identifier":
                     label = self.text(child)
                 elif child.type.endswith("_pattern"):
                     inner = self.pattern(child, binds)
-                    if label is None:
+                    if label is None and colon:
                         # `:final x` / `:x` names the field after the variable.
                         names = [c for c in self.descend(child, {"identifier"})]
                         label = self.text(names[-1]) if names else None
                         if inner[0] == "k" and kind == "object_pattern" and names:
                             inner = ["v", self.declare(self.text(names[-1])), None]
-                    fields.append([label, inner])
+                    fields.append([label, inner, self.line(child)])
                     label = None
             return ["o", declared, fields]
         return ["l", [self.pattern(c, binds) for c in kids
@@ -1386,7 +1523,7 @@ class _FileExtractor:
                 self.end(at, index, True, decl["tp"], ops)
                 members[name] = ["e", index, ["", decl["n"], [], self.line(node)], True, -1]
             elif kind == "declaration":
-                self.fields(node, unit, annotations, decl, at, groups, doc, static, ctor_docs)
+                self.field_decl(node, unit, annotations, decl, at, groups, doc, static, ctor_docs)
             elif kind.endswith("constructor_signature"):
                 ctor = self.ctor_name(node)
                 index = owner
@@ -1464,6 +1601,9 @@ class _FileExtractor:
         for part in initializers:
             for entry in self.descend(part, {"field_initializer"}):
                 eq = next((i for i, c in enumerate(entry.children) if c.type == "="), 0)
+                field = next((c for c in entry.children[:eq] if c.type == "identifier"), None)
+                if field is not None:
+                    ops.append(["m", ["th"], self.text(field), self.line(field)])
                 ops.extend(self.seq(entry.children[eq + 1:]))
             for entry in part.children:
                 if entry.type == "initializer_list_entry" and entry.children[0].type == "field_initializer":
@@ -1476,7 +1616,7 @@ class _FileExtractor:
         self.end(at, index, False, decl["tp"], ops, value)
         return self.signature(rows)
 
-    def fields(self, node, unit, annotations, decl, at, groups, doc, static, ctor_docs) -> None:
+    def field_decl(self, node, unit, annotations, decl, at, groups, doc, static, ctor_docs) -> None:
         owner = decl["i"]
         self.begin()
         extra: list = []

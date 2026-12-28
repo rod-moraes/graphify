@@ -174,3 +174,22 @@ def test_a_graph_with_no_cache_nor_stamp_is_read_again_once(tmp_path: Path, monk
     for _ in range(2):
         assert watch._rebuild_code(tmp_path, changed_paths=[tmp_path / "lib/cart.dart"], no_cluster=True)
     assert asked == [True, False]
+
+
+def test_a_use_with_no_known_type_follows_an_incremental_run(tmp_path: Path) -> None:
+    """What `affected` says of unresolved uses comes from node attributes: an
+    edit has to move them as it moves the edges."""
+    def kept(out: Path) -> dict:
+        graph = json.loads((out / "graphify-out/graph.json").read_text(encoding="utf-8"))
+        return {n["id"]: {k: n[k] for k in ("unresolved_uses", "called_as") if k in n} for n in graph["nodes"]}
+
+    root, warm = tmp_path / "src", tmp_path / "warm"
+    _write(root, {"lib/cart.dart": CART, "lib/use.dart": "int run(cart) => cart.total();\n"})
+    for text in (None, "\n\nint run(cart) => cart.total();\n", "int run(Object cart) => 1;\n"):
+        if text is not None:
+            _write(root, {"lib/use.dart": text})
+        _cli(root, warm, "update")
+        cold = tmp_path / f"cold{len(text or '')}"
+        _cli(root, cold, "update")
+        assert kept(warm) == kept(cold)
+        assert any(kept(warm).values()) == ("total" in (text or "total"))

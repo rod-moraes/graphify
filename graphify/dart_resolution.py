@@ -17,6 +17,13 @@ edges between declarations, following Dart's own rules:
 A name found lexically gives an ``EXTRACTED`` edge and one found through a
 receiver's type an ``INFERRED`` one. A name the corpus does not declare gives no
 edge and no node: an SDK or package symbol has no source to point at.
+
+A member access whose receiver has no known type is not dropped. When the corpus
+declares a member of that name, the node holding the access keeps it in
+``unresolved_uses`` (``{name: lines}``), or in ``unresolved_extension_uses`` when
+the receiver is known to be an external type, so only an extension can match. The
+members such a use may mean carry ``called_as``. ``affected`` and ``explain`` read
+the three; see :func:`graphify.affected.possible_uses`.
 """
 from __future__ import annotations
 
@@ -53,6 +60,7 @@ _ARGUMENT_MEMBERS: dict[str, dict[str, int]] = {
     "MapEntry": {"key": 0, "value": 1},
     "Map": {"remove": 1, "putIfAbsent": 1, "update": 1},
 }
+_GENERIC = _SEQUENCES | _ARGUMENT_MEMBERS.keys() | {"Future", "FutureOr", "Completer"}
 # Parameter types of the closures handed to widely used generic widgets:
 # {constructor: {label: parameter types}}; a number is a type argument.
 _CLOSURE_PARAMS: dict[str, dict[str, tuple]] = {
@@ -65,8 +73,30 @@ _CLOSURE_PARAMS: dict[str, dict[str, tuple]] = {
     "FutureBuilder": {"builder": (None, "AsyncSnapshot")},
     "Consumer": {"builder": (None, 0, None)},
     "Selector": {"selector": (None, 0), "builder": (None, 1, None)},
+    "blocTest": {"act": (0,), "verify": (0,)},
+}
+# What an untyped closure parameter of this name is, by Flutter's convention.
+_NAMED_PARAMS = {
+    "context": "BuildContext", "tester": "WidgetTester", "constraints": "BoxConstraints", "ref": "WidgetRef",
 }
 _BOOL = ("X", "bool", ())
+# A value of some external type nobody named. Code declared elsewhere cannot give
+# back a type declared here unless it is handed one: see ``_Resolver.closed``.
+_OPAQUE = ("X", "", ())
+_STATIC_RE = re.compile(r"[_$]*[A-Z]")
+_OBJECT_MEMBERS = {"toString": "String", "hashCode": "int", "runtimeType": "Type", "noSuchMethod": "dynamic"}
+_ENUM_MEMBERS = {"name": "String", "index": "int"}
+# Calls on external receivers whose type argument is that of the elements.
+_MANY = frozenset({"whereType", "cast", "widgetList", "elementList", "stateList", "renderObjectList"})
+_MAPPED = frozenset({"map", "expand", "mapIndexed", "then", "asyncMap"})
+# Core types whose supertypes are all known: ``matches`` answers for them, but for
+# the interfaces of the second set. The third holds those nothing can extend.
+_CORE_TYPES = frozenset({
+    "String", "int", "double", "num", "bool", "DateTime", "Duration", "Function", "Uri",
+    "List", "Set", "Map", "Iterable", "Future", "Stream",
+})
+_CORE_INTERFACES = frozenset({"Comparable", "Pattern"})
+_FINAL_TYPES = frozenset({"String", "int", "double", "num", "bool"})
 
 
 class _Decl:
@@ -98,6 +128,7 @@ class _File:
         self.scope: dict[str, _Decl] = {}    # library-wide, on the library's file
         self.public: dict[str, _Decl] = {}
         self.extensions: list[_Decl] = []
+        self.visible: list[_Decl] | None = None
         self.found: dict[tuple, _Decl | None] = {}
         self.decls = [_Decl(self, raw) for raw in self.facts["decls"]]
 
@@ -129,6 +160,22 @@ class _Resolver:
         self.package_roots: dict[str, set[str]] = {}
         self.edges: list[dict] = []
         self.inferred: dict[tuple, tuple | None] = {}
+        self.fields: dict[tuple[int, str], str | None] = {}
+        self.foreign: set[str] | None = None
+        # Instance members with a node, by name, and how many types declare each name.
+        self.members: dict[str, list[tuple[_Decl, dict]]] = {}
+        self.declared: dict[str, int] = {}
+        self.type_names = {d.name for f in files for d in f.decls if d.kind in _TYPE_KINDS and d.name}
+        self.top_names = {d.name for f in files for d in f.decls} | {
+            alias for f in files for d in f.decls for alias in d.raw.get("alias") or ()}
+        for file in files:
+            for decl in file.decls:
+                for name, record in (decl.raw.get("m") or {}).items():
+                    if record[3]:
+                        continue
+                    self.declared[name] = self.declared.get(name, 0) + 1
+                    if record[1] >= 0:
+                        self.members.setdefault(name, []).append((decl, file.nodes[record[1]]))
 
     # --- libraries ------------------------------------------------------------
 
@@ -305,14 +352,62 @@ class _Resolver:
             queue[:0] = self.supertypes(current)
         return (external, None) if external else None
 
+    def extensions(self, lib: _File) -> list[_Decl]:
+        """Every extension ``lib`` declares or imports."""
+        if lib.visible is None:
+            lib.visible = list(lib.extensions)
+            for _, targets, combinators in lib.imports:
+                for target in targets:
+                    lib.visible.extend(
+                        d for n, d in target.public.items() if d.kind == "extension" and _allowed(n, combinators))
+        return lib.visible
+
+    def only_extension(self, lib: _File, value: tuple | None, name: str) -> tuple | None:
+        """The extension member ``name`` must mean on a receiver whose type is
+        external or unknown: nothing else here declares the name, the library sees
+        the extension, the receiver's type does not rule it out, and no external
+        type is known to have a member of its own by that name."""
+        if self.declared.get(name) != 1 or name not in self.members:
+            return None
+        ext = self.members[name][0][0]
+        if (ext.kind != "extension" or ext not in self.extensions(lib) or not self.may_extend(ext, value)
+                or name in self.external_names()):
+            return None
+        return ("I", ext, tuple(None for _ in ext.tparams)), ext.raw["m"][name]
+
+    def external_names(self) -> set[str]:
+        """Names only an extension declares here that are used where it is not
+        seen: some external type has a member called the same."""
+        if self.foreign is None:
+            alone = {name: rows[0][0] for name, rows in self.members.items()
+                     if self.declared[name] == 1 and rows[0][0].kind == "extension"}
+            self.foreign = set()
+            for file in self.files if alone else ():
+                seen = self.extensions(file.library)
+                hidden = {name for name, ext in alone.items() if ext not in seen}
+                if hidden:
+                    for body in file.facts["bodies"]:
+                        accessed(body, hidden, self.foreign)
+        return self.foreign
+
+    def may_extend(self, ext: _Decl, value: tuple | None) -> bool:
+        """False when ``ext`` is on a type ``value`` cannot have."""
+        on = ext.raw["on"][0] if ext.raw["on"] else None
+        if value is None or on is None or on[1] in ext.tparams or on[1] in ("Object", "dynamic"):
+            return True
+        target = self.type(ext.file, on, dict.fromkeys(ext.tparams))
+        if target is None:
+            return True
+        if value[0] == "X":
+            # An external type derives from nothing declared here.
+            return (target[0] == "X" and target[1] not in _FINAL_TYPES
+                    and (value[1] not in _CORE_TYPES and not value[1].startswith("(")
+                         or target[1] in _CORE_INTERFACES))
+        return target[0] == "X" and target[1] not in _FINAL_TYPES
+
     def extension_member(self, lib: _File, value: tuple, name: str) -> tuple | None:
         names = {value[1] if value[0] == "X" else value[1].name}
-        visible = list(lib.extensions)
-        for _, targets, combinators in lib.imports:
-            for target in targets:
-                visible.extend(
-                    d for n, d in target.public.items() if d.kind == "extension" and _allowed(n, combinators))
-        for ext in visible:
+        for ext in self.extensions(lib):
             record = ext.raw["m"].get(name)
             if record is None or record[3] or not ext.raw["on"]:
                 continue
@@ -325,6 +420,49 @@ class _Resolver:
                     env[arg[1]] = value[2][i]
             return ("I", ext, tuple(env.get(p) for p in ext.tparams)), record
         return None
+
+    def external(self, value: tuple) -> bool:
+        """Whether ``value`` is an external type or derives from one, so that a
+        member not found here can be declared there."""
+        queue, seen, found = [value], set(), False
+        while queue:
+            current = queue.pop()
+            if current[0] == "X":
+                if current[1].startswith(("_$", "$")):
+                    return False  # generated code: what it declares may come from here
+                found = True
+            elif id(current[1].raw) not in seen:
+                seen.add(id(current[1].raw))
+                queue.extend(self.supertypes(current))
+        return found
+
+    def closed(self, value: tuple | None) -> bool:
+        """Whether ``value`` holds no type declared here, nor one unknown, that a
+        member of its external type could give back."""
+        if value is None:
+            return False
+        if value[0] == "X":
+            if value[1] in ("dynamic", "Object", "Function") or value[1] in _GENERIC and not value[2]:
+                return False
+            if value[1].startswith(("_$", "$")):  # generated next to code of the corpus
+                return False
+            return all(self.closed(a) for a in value[2])
+        return value[0] in "CE"
+
+    def gives_external(self, value: tuple) -> bool:
+        """Whether a member of ``value`` that nothing here declares has an external type."""
+        if value[0] == "X":
+            return self.closed(value)
+        queue, seen = [value], set()
+        while queue:
+            current = queue.pop()
+            if current[0] == "X":
+                if not self.closed(current):
+                    return False
+            elif id(current[1].raw) not in seen:
+                seen.add(id(current[1].raw))
+                queue.extend(self.supertypes(current))
+        return True
 
     def matches(self, value: tuple, name: str, names: set[str]) -> bool:
         if name in names or (name == "Iterable" and value[1] in _SEQUENCES):
@@ -389,7 +527,9 @@ class _Resolver:
         for file in self.files:
             uses: dict[tuple[str, str], list] = {}
             for at in range(len(file.facts["bodies"])):
-                _Body(self, file, at, uses=uses).run()
+                body = _Body(self, file, at, uses=uses)
+                body.run()
+                self.keep_unresolved(file, body)
             for decl in file.decls:
                 if decl.kind in _TYPE_KINDS:
                     self.hierarchy(file, decl, uses)
@@ -410,6 +550,18 @@ class _Resolver:
                         self.edge(file, source, owner, "references", [], context="dartdoc_macro")
         return self.edges
 
+    def keep_unresolved(self, file: _File, body: "_Body") -> None:
+        """Store on the body's node the uses whose receiver has no known type."""
+        node = file.nodes[body.at]
+        for (name, extension), lines in body.unresolved.items():
+            kept = node.setdefault("unresolved_extension_uses" if extension else "unresolved_uses", {})
+            kept[name] = sorted({*kept.get(name, ()), *lines})
+            for decl, member in self.members[name]:
+                if decl.kind == "extension":
+                    member["called_as"] = {"name": name, "extension": True}
+                elif not extension:
+                    member["called_as"] = {"name": name}
+
     def hierarchy(self, file: _File, decl: _Decl, uses: dict) -> None:
         raw = decl.raw
         rows = [("inherits", [raw["sup"]] if raw["sup"] else []), ("mixes_in", raw["mix"]),
@@ -429,7 +581,13 @@ class _Resolver:
         if raw["k"] == "extension":
             return
         for name, record in raw["m"].items():
-            if record[1] < 0 or record[3]:
+            if record[3]:
+                continue
+            if record[1] < 0:
+                base = self.overridden(value, name)
+                if base:
+                    line = record[2][3] if record[2] else raw["l"]
+                    note_use(uses, decl.id, base, "references", False, line)
                 continue
             for parent in self.supertypes(value):
                 got = self.member(parent, name)
@@ -438,6 +596,21 @@ class _Resolver:
                     self.edge(file, base.file.nodes[got[1][1]]["id"], file.nodes[record[1]]["id"], "dispatches_to",
                               [int(file.nodes[record[1]]["source_location"][1:])], exact=False)
                     break
+
+    def overridden(self, value: tuple, name: str) -> str | None:
+        """The declaration that the plain field ``name`` of ``value``'s type
+        implements. The field has no node: using it is using that one."""
+        key = (id(value[1].raw), name)
+        if name not in self.members or key in self.fields:
+            return self.fields.get(key)
+        found = None
+        for parent in self.supertypes(value):
+            got = self.member(parent, name)
+            if got and got[1] and got[1][1] >= 0:
+                found = got[0][1].file.nodes[got[1][1]]["id"]
+                break
+        self.fields[key] = found
+        return found
 
     def mention(self, file: _File, source: str, ref: list | None, env: dict, uses: dict) -> None:
         if ref is None:
@@ -449,6 +622,22 @@ class _Resolver:
                 note_use(uses, source, decl.id, "references", True, line)
         for arg in args:
             self.mention(file, source, arg, env, uses)
+
+
+def accessed(outline: list, names: set[str], found: set[str]) -> None:
+    """Add to ``found`` the ``names`` that ``outline`` accesses as members."""
+    pending = [outline]  # no recursion: an outline nests deeper than its code
+    while pending:
+        part = pending.pop()
+        # A parameter called `m` is also a row of four, with a type or None third.
+        if len(part) == 4 and part[0] == "m" and isinstance(part[2], str) and part[2] in names:
+            found.add(part[2])
+        pending.extend(p for p in part if isinstance(p, list))
+
+
+def names_any(ref: list | None, names: list) -> bool:
+    """Whether type ``ref`` mentions one of ``names``."""
+    return ref is not None and (not ref[0] and ref[1] in names or any(names_any(a, names) for a in ref[2]))
 
 
 def note_use(uses: dict, source: str, target: str, relation: str, exact: bool, line: int) -> None:
@@ -464,6 +653,7 @@ def note_use(uses: dict, source: str, target: str, relation: str, exact: bool, l
 
 
 _READ, _CALL, _RECEIVER = 0, 1, 2
+_INFERRED_DEPTH = 3
 
 
 class _Body:
@@ -476,14 +666,18 @@ class _Body:
         self.lib = file.library
         decl, owner, self.static, tparams, self.ops, self.result = file.facts["bodies"][at]
         self.cls = file.decls[decl] if decl >= 0 else None
+        self.at = owner
         self.owner = file.nodes[owner]["id"]
+        self.unresolved: dict[tuple[str, bool], set[int]] = {}
         self.env: dict = dict.fromkeys(tparams)
         self.uses: dict = {} if uses is None else uses
         self.quiet = 1 if quiet else 0
+        self.inferring = 0
         self.slots: dict[int, tuple | None] = {}
         self.promoted: dict[str, tuple | None] = {}
         self.tested: list[tuple[dict, Any, Any]] = []  # what each type test replaced
         self.cascade: list = []
+        self.loose: set[int] = set()  # variables declared with neither type nor value
 
     def run(self) -> None:
         for op in self.ops:
@@ -501,6 +695,20 @@ class _Body:
         if self.quiet or target == self.owner or (self.cls is not None and target == self.cls.id):
             return
         note_use(self.uses, self.owner, target, "calls" if mode == _CALL else "references", exact, line)
+
+    def unknown(self, value: tuple | None, name: str, mode: int, line: int) -> tuple | None:
+        """A member no known type declares: link the one extension that fits, or
+        keep the use for whoever asks about a member of that name."""
+        only = self.r.only_extension(self.lib, value, name)
+        if only:
+            return self.use_member(only[0], only[1], mode, line, False)
+        if self.quiet or name not in self.r.members:
+            return None
+        extension = value is not None
+        if extension and not any(d.kind == "extension" and self.r.may_extend(d, value) for d, _ in self.r.members[name]):
+            return None
+        self.unresolved.setdefault((name, extension), set()).add(line)
+        return None
 
     def mention(self, ref: list | None) -> None:
         if not self.quiet and ref is not None:
@@ -547,7 +755,7 @@ class _Body:
             record = cls.raw["m"].get(name)
             if record is not None:
                 own = ("I", cls, tuple(self.env.get(p) for p in cls.tparams))
-                return self.use_member(own, record, mode, line, True)
+                return self.use_member(own, record, mode, line, True, name)
         decl = self.r.lookup(self.lib, "", name)
         if decl is not None:
             return self.use_decl(decl, mode, line)
@@ -555,8 +763,16 @@ class _Body:
             return ("P", name)
         this = self.this()
         if this is not None and this[0] in "IX":
-            return self.access(this, name, mode, line, True)
-        return None
+            got = self.access(this, name, mode, line, True)
+            if got is not None and got is not _OPAQUE:
+                return got
+        if name in _NAMED_PARAMS:
+            return ("X", _NAMED_PARAMS[name], ())
+        if name in self.r.top_names:
+            return None
+        if _STATIC_RE.match(name):
+            return ("E", name)
+        return _OPAQUE if this is None or this[0] == "I" and self.r.gives_external(this) else None
 
     def use_decl(self, decl: _Decl, mode: int, line: int):
         if decl.kind in _TYPE_KINDS and not decl.provider:
@@ -572,23 +788,32 @@ class _Body:
         raw = decl.raw
         got = (self.r.type(decl.file, raw["t"], dict.fromkeys(decl.tparams)) if raw["t"]
                else self.r.infer(decl.file, raw.get("b")))
-        return got if decl.kind == "var" or raw.get("g") else ("F", got, None, (decl.file, raw["p"]))
+        return got if decl.kind == "var" or raw.get("g") else ("F", got, None, (decl.file, raw["p"]), decl)
 
-    def use_member(self, owner: tuple, record: list, mode: int, line: int, exact: bool):
+    def use_field(self, owner: tuple, name: str, line: int) -> None:
+        base = self.r.overridden(owner, name)
+        if base:
+            self.note(base, _READ, line, False)
+
+    def use_member(self, owner: tuple, record: list, mode: int, line: int, exact: bool, name: str = ""):
         kind, index = record[0], record[1]
         if index >= 0:
             self.note(owner[1].file.nodes[index]["id"], mode, line, exact)
+        elif name and not record[3] and not self.quiet:
+            self.use_field(owner, name, line)
         got = self.r.record_type(owner, record)
-        return ("F", got, (owner, record), (owner[1].file, record[6])) if kind == "m" else got
+        return ("F", got, (owner, record), (owner[1].file, record[6]), None) if kind == "m" else got
 
     def access(self, value: tuple | None, name: str, mode: int, line: int, exact: bool = False):
         """The value of ``value.name``, noting the declaration it names."""
-        if value is None:
-            return None
+        if value is None or value[0] == "X" and (value[1] in ("dynamic", "Object") or value[1] in self.r.type_names):
+            return self.unknown(None, name, mode, line)
         kind = value[0]
         if kind == "P":
             decl = self.r.lookup(self.lib, value[1], name)
             return self.use_decl(decl, mode, line) if decl is not None else None
+        if kind == "E":
+            return _OPAQUE  # a static member of an external type
         if kind == "C":
             return self.static_access(value[1], name, mode, line)
         if kind == "V":
@@ -602,11 +827,13 @@ class _Body:
                 if got and got[1]:
                     return self.use_member(got[0], got[1], mode, line, True)
             return None
+        if kind == "F" and name == "call":
+            return value
         if kind not in "IX":
             return None
         got = self.r.member(value, name)
         if got and got[1]:
-            return self.use_member(got[0], got[1], mode, line, exact)
+            return self.use_member(got[0], got[1], mode, line, exact, name)
         extended = self.r.extension_member(self.lib, value, name)
         if extended:
             return self.use_member(extended[0], extended[1], mode, line, False)
@@ -614,7 +841,18 @@ class _Body:
             args = got[0][2]
             at = _ARGUMENT_MEMBERS[got[0][1]][name]
             return args[at] if at < len(args) else None
-        return self.core_member(value, name)
+        known = self.core_member(value, name)
+        if known is not None:
+            return known
+        core = _OBJECT_MEMBERS.get(name) or kind == "I" and value[1].kind == "enum" and _ENUM_MEMBERS.get(name)
+        if core:
+            return ("X", core, ())
+        external = self.r.external(value)
+        found = self.unknown(value if external else None, name, mode, line)
+        if found or not external or not self.r.gives_external(value):
+            return found
+        # What an extension declared here gives is not external.
+        return None if any(d.kind == "extension" for d, _ in self.r.members.get(name, ())) else _OPAQUE
 
     @staticmethod
     def core_member(value: tuple, name: str):
@@ -622,7 +860,12 @@ class _Body:
             return None
         core, args = value[1], value[2]
         first = args[0] if args else None
+        if core.startswith("("):  # a record: its fields' names, `$1` on for the others
+            names = core[1:-1].split(",")
+            return args[names.index(name)] if name in names else None
         if core in _SEQUENCES:
+            if name == "indexed":
+                return ("X", "Iterable", (("X", "($1,$2)", (("X", "int", ()), first)),))
             if name in _SAME_SEQUENCE:
                 return value
             if name in _ELEMENT:
@@ -634,6 +877,10 @@ class _Body:
                 return ("X", "Iterable", (first,))
             if name == "entries":
                 return ("X", "Iterable", (("X", "MapEntry", args),))
+        elif core == "Completer" and name == "future":
+            return ("X", "Future", args)
+        elif core == "TypeMatcher" and name == "having":
+            return value
         elif core == "Future" and name in ("timeout", "whenComplete", "catchError"):
             return value
         return None
@@ -673,37 +920,127 @@ class _Body:
             got = self.ev(callee, _CALL)
         for targ in targs:
             self.mention(targ)
-        types = tuple(self.r.type(self.file, t, self.env) for t in targs)
-        returned, first = self.arguments(args, self.expected(got, types, args) or self.hints(callee, base, types))
-        if got is None:
-            if base is not None and base[0] == "X" and callee[0] == "m":
-                if callee[2] in ("map", "expand", "mapIndexed", "then", "asyncMap") and returned:
-                    if callee[2] == "expand" and returned[0] == "X" and returned[2]:
-                        return returned
-                    wrapper = base[1] if base[1] in ("Future", "Stream") else "Iterable"
-                    return ("X", wrapper, (returned,))
-                if base[1].endswith("Ref") and callee[2] in ("read", "watch"):
-                    return first
-            # `locator<Foo>()`, `context.read<Foo>()`: the one type asked for.
-            return types[0] if len(types) == 1 else None
+        types = tuple(self.r.type(self.file, t, self.env) for t in targs) or self.inferred_types(got, args)
+        returned, first, closed = self.arguments(
+            args, self.expected(got, types, args) or self.hints(callee, base, types))
+        if got is None or got is _OPAQUE:
+            if got is None and callee[0] == "lo":
+                self.unknown(None, "call", _CALL, line)
+            return self.external_call(callee, base, got, types, returned, first, closed)
+        if got[0] == "E":
+            return self.external_made(got[1], types, first, closed)
         if got[0] == "C":
             return ("I", got[1], types)
         if got[0] == "F":
             if types and got[2] is not None:
                 return self.r.record_type(got[2][0], got[2][1], types)
+            if types and got[4] is not None and got[4].raw["t"]:
+                return self.r.type(got[4].file, got[4].raw["t"], dict(zip(got[4].tparams, types)))
             return got[1]
         if got[0] == "X" and got[1] == "Function":
             return got[2][0] if got[2] else None
         if got[0] == "I":
             found = self.r.member(got, "call")
             if found and found[1]:
-                return self.r.record_type(found[0], found[1])
+                called = self.use_member(found[0], found[1], _CALL, line, False)
+                return called[1] if called and called[0] == "F" else called
         return got if callee[0] == "m" else None
+
+    @staticmethod
+    def external_call(callee: list, base: tuple | None, got: tuple | None, types: tuple,
+                      returned: tuple | None, first: tuple | None, closed: bool) -> tuple | None:
+        """What calling something not declared here gives."""
+        name = callee[2] if callee[0] == "m" else callee[1] if callee[0] == "id" else ""
+        if base is not None and base[0] == "X":
+            if name in _MAPPED and (types or returned):
+                inner = types[0] if types else returned
+                if name == "expand" and not types and returned and returned[0] == "X" and returned[2]:
+                    return returned
+                return ("X", base[1] if base[1] in ("Future", "Stream") else "Iterable", (inner,))
+            if base[1].endswith("Ref") and name in ("read", "watch"):
+                return first
+        if name in _MANY and types:
+            return ("X", "Iterable", types)
+        if name == "isA":
+            return ("X", "TypeMatcher", types)
+        # `locator<Foo>()`, `context.read<Foo>()`: the one type asked for.
+        if len(types) == 1:
+            return types[0]
+        return _OPAQUE if got is _OPAQUE and closed and not types else None
+
+    def inferred_types(self, callee: tuple | None, args: list) -> tuple:
+        """The type arguments a generic declared here takes from ``args`` when
+        none is written: `first(carts)` for `T first<T>(List<T> all)`."""
+        if callee is None or callee[0] not in "CF":
+            return ()
+        if callee[0] == "C":
+            names = callee[1].tparams
+            ctor = callee[1].raw["c"].get("" if callee[2] == "new" else callee[2])
+            params, fields = (ctor[1] if ctor else ()), callee[1].raw["m"]
+        elif callee[3] is None:
+            return ()
+        else:
+            names = callee[4].tparams if callee[4] else callee[2][1][5]
+            params, fields = callee[3][1], {}
+        # Each level evaluates its arguments once more: stop before that adds up.
+        if not names or self.inferring >= _INFERRED_DEPTH:
+            return ()
+        found: dict = {}
+        given = {at if label is None else label: arg for at, (label, arg, _) in enumerate(args)}
+        self.quiet += 1
+        self.inferring += 1
+        for at, (label, ref, field) in enumerate(params):
+            arg = given.get(at if label is None else label)
+            if ref is None and field in fields:
+                ref = fields[field][2]
+            if arg is not None and names_any(ref, names):
+                self.unify(ref, self.ev(arg), names, found)
+        self.inferring -= 1
+        self.quiet -= 1
+        return tuple(found.get(n) for n in names) if found else ()
+
+    def unify(self, ref: list | None, value: tuple | None, names: list, found: dict) -> None:
+        """Bind the type parameters ``names`` that ``ref`` mentions to their part of ``value``."""
+        if ref is None or value is None:
+            return
+        prefix, name, args, _ = ref
+        if not prefix and name in names:
+            if value[0] in "IX" and value is not _OPAQUE:
+                found.setdefault(name, value)
+        elif value[0] == "F":
+            if name == "Function" and args:
+                self.unify(args[0], value[1], names, found)
+        elif name == "FutureOr" and not (value[0] == "X" and value[1] in ("Future", "FutureOr")):
+            self.unify(args[0] if args else None, value, names, found)
+        else:
+            queue, seen = [value], set()
+            while queue:
+                current = queue.pop(0)
+                if current[0] not in "IX":
+                    return
+                own = current[1] if current[0] == "X" else current[1].name
+                if own == name or current[0] == "X" and own in _SEQUENCES and name in _SEQUENCES:
+                    for inner, part in zip(args, current[2]):
+                        self.unify(inner, part, names, found)
+                    return
+                if current[0] == "I" and id(current[1].raw) not in seen:
+                    seen.add(id(current[1].raw))
+                    queue.extend(self.r.supertypes(current))
+
+    @staticmethod
+    def external_made(name: str, types: tuple, first: tuple | None, closed: bool) -> tuple:
+        """What a constructor of an external type gives. With no type written, a
+        generic one takes it from its argument (`ValueNotifier(cart)`)."""
+        if not types and not closed:
+            types = (first if first and first[0] in "IX" else None,)
+        return ("X", name, types)
 
     def expected(self, callee: tuple | None, types: tuple, args: list) -> dict:
         """Parameter types of the closures ``callee`` declares it takes, keyed by
         the argument's label or position. An argument that fills a field with a
         node of its own is noted as a use of it."""
+        if callee is not None and callee[0] == "X" and callee[1] == "Function":
+            return {at: t[2][1:] for at, t in enumerate(callee[2][1:]) if t and t[0] == "X" and t[1] == "Function"}
         if callee is None or callee[0] not in "CF":
             return {}
         fields: dict = {}
@@ -722,6 +1059,8 @@ class _Body:
             file, params = callee[3]
             if callee[2] is not None:
                 env = self.r.env_of(callee[2][0])
+            names = callee[4].tparams if callee[4] else callee[2][1][5] if callee[2] else []
+            env.update((p, types[i] if i < len(types) else None) for i, p in enumerate(names))
         out: dict = {}
         given = {label: line for label, _, line in args if label}
         for at, (label, ref, field) in enumerate(params):
@@ -737,17 +1076,20 @@ class _Body:
         return out
 
     def arguments(self, args: list, hints: dict) -> tuple:
-        """Evaluate call arguments; returns what the last closure among them yields
-        and the value of the first argument."""
+        """Evaluate call arguments; returns what the last closure among them yields,
+        the value of the first argument, and whether none carries a type declared here."""
         returned = first = None
+        closed = True
         for at, (label, arg, _line) in enumerate(args):
             if arg is not None and arg[0] == "fn":
                 got = self.closure(arg, _READ, hints.get(at if label is None else label) or hints.get(label) or ())
                 returned = got[1] or returned
+                closed = closed and self.r.closed(got[1])
             else:
                 got = self.ev(arg)
                 first = got if at == 0 else first
-        return returned, first
+                closed = closed and (arg is None or self.r.closed(got))
+        return returned, first, closed
 
     def hints(self, callee: list, base: tuple | None, types: tuple) -> dict:
         if callee[0] == "id" and types:
@@ -768,20 +1110,22 @@ class _Body:
                 return {None: [args[0], args[0]]}
             if core == "Map":
                 return {None: list(args)}
-            if core == "Future":
+            if core in ("Future", "TypeMatcher"):
                 return {None: [args[0]]}
         return {}
 
     def closure(self, e, mode, hints=()):
-        for i, (_, slot, declared, _named) in enumerate(e[1]):
-            self.slots[slot] = (self.r.type(self.file, declared, self.env) if declared
-                                else hints[i] if i < len(hints) else None)
+        for i, (name, slot, declared, _named) in enumerate(e[1]):
+            got = self.r.type(self.file, declared, self.env) if declared else hints[i] if i < len(hints) else None
+            if got is None and not declared and name in _NAMED_PARAMS:
+                got = ("X", _NAMED_PARAMS[name], ())
+            self.slots[slot] = got
         mark = len(self.tested)
         for op in e[2]:
             self.ev(op)
         got = self.ev(e[3])
         self.forget(mark)
-        return ("F", self.r.type(self.file, e[4], self.env) if e[4] else got, None, None)
+        return ("F", self.r.type(self.file, e[4], self.env) if e[4] else got, None, None, None)
 
     def create(self, e, mode):
         _, ref, ctor, args, line = e
@@ -802,13 +1146,15 @@ class _Body:
             self.note(found.id, _CALL, at)
             if made:
                 self.note(found.file.nodes[made[0]]["id"], _CALL, at)
-            got = ("I", found, tuple(self.r.type(self.file, t, self.env) for t in targs))
+            got = ("I", found, ())
         for targ in targs:
             self.mention(targ)
-        types = tuple(self.r.type(self.file, t, self.env) for t in targs)
         made_by = ("C", found, ctor or "") if got and found is not None and found.kind != "alias" else None
-        self.arguments(args, self.expected(made_by, types, args) or self.hints(["id", name], None, types))
-        return got or ("X", name, types)
+        types = tuple(self.r.type(self.file, t, self.env) for t in targs) or self.inferred_types(made_by, args)
+        if made_by:
+            got = ("I", found, types)
+        _, first, closed = self.arguments(args, self.expected(made_by, types, args) or self.hints(["id", name], None, types))
+        return got or self.external_made(name, types, first, closed)
 
     def await_(self, e, mode):
         got = self.ev(e[1])
@@ -860,8 +1206,11 @@ class _Body:
         self.assume_failed(e[1])
         for op in e[3]:
             self.ev(op)
-        if not e[4]:
-            self.forget(mark)
+        if e[4]:
+            return None
+        self.forget(mark)
+        if e[5]:  # only a true condition gets past the `else`
+            self.assume_held(e[1])
         return None
 
     def either(self, e, mode):
@@ -907,20 +1256,33 @@ class _Body:
         for op in condition if len(condition) == 1 else ():
             if op[0] == "is" and op[3]:
                 self.narrow(op[1], self.r.type(self.file, op[2], self.env))
-            elif op[0] == "not" and op[1][0] == "is" and not op[1][3]:
-                self.narrow(op[1][1], self.r.type(self.file, op[1][2], self.env))
+            elif op[0] == "not":
+                self.assume_held([op[1]])
             elif op[0] == "or":
                 for item in op[1]:
                     self.assume_failed([item])
 
+    def assume_held(self, condition: list) -> None:
+        """Narrow by a condition known to be true."""
+        for op in condition:
+            if op[0] == "is" and not op[3]:
+                self.narrow(op[1], self.r.type(self.file, op[2], self.env))
+            elif op[0] == "s":
+                self.assume_held(op[1])
+            elif op[0] == "not":
+                self.assume_failed([op[1]])
+
     def refute(self, e, mode):
         self.scoped(e, mode)
+        self.assume_failed([e[1]])
         return _BOOL
 
     def cast(self, e, mode):
         self.ev(e[1])
         self.mention(e[2])
-        return self.r.type(self.file, e[2], self.env)
+        got = self.r.type(self.file, e[2], self.env)
+        self.narrow(e[1], got)
+        return got
 
     def test(self, e, mode):
         self.ev(e[1])
@@ -939,11 +1301,37 @@ class _Body:
             self.mention(targ)
         found = None
         for item in e[3]:
+            if e[1] == "Map" and item[0] == "s" and len(item[1]) == 2:
+                pair = tuple(self.ev(part) for part in item[1])
+                types = types or (pair if any(pair) else ())
+                continue
             got = self.ev(item)
             found = found or got
         if not types and found and e[1] in ("List", "Set"):
             types = (found,)
         return ("X", e[1], types)
+
+    def record(self, e, mode):
+        return ("X", e[1], tuple(self.ev(item) for item in e[2]))
+
+    def assign(self, e, mode):
+        """`x = value`: what a test said of ``x`` no longer holds, and a variable
+        declared with neither type nor value takes this one."""
+        self.ev(e[1])
+        got = self.ev(e[2])
+        store: dict = self.slots if e[1][0] == "lo" else self.promoted
+        key = e[1][1]
+        if e[1][0] == "lo" and key in self.loose:
+            self.slots[key] = got
+            return got
+        before = next((b for s, k, b in self.tested if s is store and k == key), None)
+        if before is not None:
+            self.tested.append((store, key, store.get(key, self)))
+            if before is self:
+                store.pop(key, None)
+            else:
+                store[key] = before
+        return got
 
     def several(self, e, mode):
         for item in e[1]:
@@ -960,6 +1348,8 @@ class _Body:
     def declare(self, e, mode):
         got = self.ev(e[3])
         self.slots[e[1]] = self.r.type(self.file, e[2], self.env) if e[2] else got
+        if e[2] is None and e[3] is None:
+            self.loose.add(e[1])
         return None
 
     def iterate(self, e, mode):
@@ -968,7 +1358,12 @@ class _Body:
         return None
 
     def match(self, e, mode):
-        self.bind(e[1], self.ev(e[2]))
+        pattern, source = e[1], e[2]
+        self.bind(pattern, self.ev(source))
+        # `case Foo():` proves the matched variable a `Foo`.
+        declared = pattern[1] if pattern[0] == "o" else pattern[2] if pattern[0] == "v" else None
+        if declared and source and source[0] == "nv":
+            self.narrow(source[1], self.r.type(self.file, declared, self.env))
         return None
 
     def match_each(self, e, mode):
@@ -989,15 +1384,12 @@ class _Body:
             self.mention(pattern[1])
             if pattern[1]:
                 value = self.r.type(self.file, pattern[1], self.env) or value
-            for i, (label, inner) in enumerate(pattern[2]):
-                got = None
-                if value and value[0] == "X" and value[1] == "()":
-                    got = value[2][i] if i < len(value[2]) else None
-                elif label:
-                    self.quiet += 1
-                    got = self.access(value, label, _READ, 0)
-                    self.quiet -= 1
-                self.bind(inner, got)
+            place = 0
+            for label, inner, line in pattern[2]:
+                if not label:
+                    place += 1
+                    label = f"${place}"
+                self.bind(inner, self.access(value, label, _READ, line))
 
 
 _EVALUATORS = {
@@ -1006,5 +1398,5 @@ _EVALUATORS = {
     "cs": _Body.cascade_, "if": _Body.choose, "as": _Body.cast, "is": _Body.test,
     "t": _Body.type_mention, "fn": _Body.closure, "x": _Body.literal, "s": _Body.several,
     "br": _Body.branch, "or": _Body.either, "not": _Body.refute, "sc": _Body.scoped,
-    "nv": _Body.silent, "d": _Body.declare, "it": _Body.iterate, "pa": _Body.match, "pi": _Body.match_each,
+    "nv": _Body.silent, "rec": _Body.record, "=": _Body.assign, "d": _Body.declare, "it": _Body.iterate, "pa": _Body.match, "pi": _Body.match_each,
 }
