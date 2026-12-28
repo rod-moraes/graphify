@@ -1195,6 +1195,28 @@ def _java_constructor_callers(
     ]
 
 
+def _dart_partners(targets: list[Path], deleted: "set[str]", code_files: list[Path]) -> list[Path]:
+    """Every Dart file, when a Dart file (or a ``pubspec.yaml``) changed or went away.
+
+    Dart edges come from ``dart_facts`` of the whole corpus, not from the graph:
+    a new declaration, a dropped ``show`` or another return type reaches files
+    that mention neither the file nor each other. The unchanged ones come from
+    the AST cache (see ``partners_to_refresh``), so this reads them, not parses.
+    """
+    names = [*(p.name for p in targets), *(key.rsplit("/", 1)[-1] for key in deleted)]
+    if not any(n.lower().endswith(".dart") or n == "pubspec.yaml" for n in names):
+        return []
+    return [p for p in code_files if p.suffix.lower() == ".dart"]
+
+
+def partners_to_refresh(partners: list[Path]) -> list[Path]:
+    """The partners whose AST cache entry replays an old resolution.
+
+    A Dart entry holds only what its own file says, so it is still good.
+    """
+    return [p for p in partners if p.suffix.lower() != ".dart"]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -1214,7 +1236,8 @@ def _incremental_partners(
     (including package ``__init__.py`` submodules), importers of edited Python
     package initializers and their parent packages, then the JS/TS importers of
     any barrel among the widened set, so a barrel's colliding sibling and a
-    deleted partial's importers are both followed.
+    deleted partial's importers are both followed. A Dart change takes every
+    Dart file.
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
@@ -1257,13 +1280,14 @@ def _incremental_partners(
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
     later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
+    dart = [p for p in _dart_partners(targets, deleted, code_files) if Path(os.path.abspath(p)) not in exclude]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *later):
+    for p in (*collision, *later, *dart):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
@@ -4441,7 +4465,7 @@ def _rebuild_code_inner(
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
             resolution_context_stub_ids=resolution_context_stub_ids or None,
-            refresh_paths=neighbour_partners or None,
+            refresh_paths=partners_to_refresh(neighbour_partners) or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,

@@ -5775,6 +5775,7 @@ def dispatch_command(cmd: str) -> None:
                         _context_salted_stub_ids,
                         _incremental_partners,
                     )
+                        partners_to_refresh,
                     _neighbour_partners = _incremental_partners(
                         list(code_files),
                         {
@@ -5793,7 +5794,7 @@ def dispatch_command(cmd: str) -> None:
                     # Unchanged files re-extracted because a neighbour changed:
                     # their AST cache entry replays the old resolution.
                     if _neighbour_partners:
-                        ast_kwargs["refresh_paths"] = _neighbour_partners
+                        ast_kwargs["refresh_paths"] = partners_to_refresh(_neighbour_partners)
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
                     # Sourceless stub ids an unchanged file holds salted with its
                     # path: a re-extracted file referencing the same type salts
