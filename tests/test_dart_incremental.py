@@ -128,3 +128,49 @@ def test_a_dart_change_takes_every_dart_file_from_the_cache(tmp_path: Path) -> N
     assert partners([files[0]], set()) == ["b.dart"]
     assert partners([], {str(tmp_path / "gone.dart")}) == ["a.dart", "b.dart"]
     assert partners([files[2]], set()) == []
+
+
+def _asks(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    from graphify import watch
+
+    asked: list[bool] = []
+    real = watch._built_by_other_extractor
+    monkeypatch.setattr(watch, "_built_by_other_extractor", lambda out: asked.append(real(out)) or asked[-1])
+    return asked
+
+
+def test_extract_reads_all_code_again_once_after_another_version_s_update(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from graphify import __main__, cache, watch
+
+    root = tmp_path / "src"
+    _write(root, {"lib/cart.dart": CART})
+    monkeypatch.setattr(cache, "_EXTRACTOR_VERSION", "0.0.1")
+    assert watch._rebuild_code(root, no_cluster=True)
+    monkeypatch.setattr(cache, "_EXTRACTOR_VERSION", "0.0.2")
+    asked = _asks(monkeypatch)
+    monkeypatch.setattr(__main__, "_check_skill_version", lambda _: None)
+    for clustering in ([], ["--no-cluster"], []):
+        monkeypatch.setattr(sys, "argv", ["graphify", "extract", str(root), "--code-only", *clustering])
+        try:
+            __main__.main()
+        except SystemExit as done:
+            assert not done.code
+    assert asked == [True, False, False]
+
+
+def test_a_graph_with_no_cache_nor_stamp_is_read_again_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    from graphify import watch
+
+    _write(tmp_path, {"lib/cart.dart": CART})
+    assert watch._rebuild_code(tmp_path, no_cluster=True)
+    out = tmp_path / "graphify-out"
+    assert (out / "manifest.json").is_file()
+    shutil.rmtree(out / "cache")
+    (out / watch._BUILD_STATE_NAME).unlink(missing_ok=True)
+    asked = _asks(monkeypatch)
+    for _ in range(2):
+        assert watch._rebuild_code(tmp_path, changed_paths=[tmp_path / "lib/cart.dart"], no_cluster=True)
+    assert asked == [True, False]

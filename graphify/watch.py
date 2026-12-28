@@ -3367,10 +3367,12 @@ def _built_by_other_extractor(out: Path) -> bool:
     """Whether the graph in ``out`` came from another graphify or grammar set.
 
     An unchanged file then still has a different extraction, so a run that only
-    looks at changed files would keep the old graph, or mix the two. Needs
-    evidence, the stamp of the last rebuild or an AST cache left only by the
-    other extractor, and must be asked before anything opens the AST cache:
-    opening it removes the other extractor's entries.
+    looks at changed files would keep the old graph, or mix the two. The evidence
+    is the stamp of the last rebuild or an AST cache left only by the other
+    extractor. With neither, the manifest vouches for files without saying who
+    read them, so the answer is yes, once: that run leaves a cache behind. Must be
+    asked before anything opens the AST cache: opening it removes the other
+    extractor's entries.
     """
     if not (out / "graph.json").is_file():
         return False
@@ -3384,8 +3386,16 @@ def _built_by_other_extractor(out: Path) -> bool:
     try:
         built = {p.name for p in (out / "cache" / "ast").iterdir() if p.is_dir() and p.name.startswith("v")}
     except OSError:
-        return False
-    return bool(built) and epoch not in built
+        built = set()
+    if not built:
+        return not (out / _BUILD_STATE_NAME).is_file() and (out / "manifest.json").is_file()
+    return epoch not in built
+
+
+def _forget_other_extractor(out: Path) -> None:
+    """Drop the last rebuild's stamp, once a full re-extraction by ``extract``
+    replaced the graph it described. Its own cache then says who built this one."""
+    (out / _BUILD_STATE_NAME).unlink(missing_ok=True)
 
 
 def _scan_digest(detected: dict) -> str:
