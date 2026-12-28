@@ -502,6 +502,10 @@ def resolve_seed_outcome(
     return None, [str(node_id) for node_id in rivals]
 
 
+# Use sites listed per node; the rest are counted.
+_MAX_SITES = 8
+
+
 def format_affected(
     graph: nx.Graph,
     query: str,
@@ -510,7 +514,13 @@ def format_affected(
     depth: int = 2,
     root: Path | None = None,
     seed: str | None = None,
+    max_indirect: int | None = None,
 ) -> str:
+    """Render the impact of ``query``: direct users first, each at its use sites.
+
+    ``max_indirect`` caps the nodes listed beyond depth 1; the count left out is
+    always stated.
+    """
     relation_list = tuple(relations)
     if seed is None:
         seed = resolve_seed(graph, query, root)
@@ -518,27 +528,36 @@ def format_affected(
         return f"No unique node match for {query}"
 
     hits = affected_nodes(graph, seed, relations=relation_list, depth=depth)
-    lines = [
-        f"Affected nodes for {_node_label(graph, seed)}",
-        f"Relations: {', '.join(relation_list)}",
-        f"Depth: {depth}",
-    ]
+    lines = [f"Affected nodes for {_node_label(graph, seed)}"]
+    if relation_list != DEFAULT_AFFECTED_RELATIONS:
+        lines.append(f"Relations: {', '.join(relation_list)}")
+    lines.append(f"Depth: {depth}")
     if not hits:
         lines.append("No affected nodes found.")
         return "\n".join(lines)
 
+    left_out = 0
+    if max_indirect is not None:
+        direct = [hit for hit in hits if hit.depth <= 1]
+        indirect = [hit for hit in hits if hit.depth > 1]
+        left_out = max(0, len(indirect) - max_indirect)
+        hits = direct + indirect[:max_indirect]
     for hit in hits:
         data = graph.nodes[hit.node_id]
         if hit.via_location:
             # The relation SITE in this node's file (call/import/reference line),
             # labeled by [via_relation] so it's never mistaken for a def line.
-            where = ",".join(f"L{n}" for n in hit.via_lines) if len(hit.via_lines) > 1 else hit.via_location
+            where = ",".join(f"L{n}" for n in hit.via_lines[:_MAX_SITES]) if len(hit.via_lines) > 1 else hit.via_location
+            if len(hit.via_lines) > _MAX_SITES:
+                where += f" (+{len(hit.via_lines) - _MAX_SITES} lines)"
             location = f"{hit.via_file or data.get('source_file') or '-'}:{where}"
         else:
             location = _format_location(data)  # honest fallback: the node's own def line
         lines.append(
             f"- {_node_label(graph, hit.node_id)} [{hit.via_relation}] {location}"
         )
+    if left_out:
+        lines.append(f"... and {left_out} more beyond depth 1 (--all lists them, --depth 1 drops them)")
     return "\n".join(lines)
 
 

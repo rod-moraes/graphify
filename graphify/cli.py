@@ -2791,7 +2791,7 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(EXIT_NOT_FOUND)
     elif cmd == "affected":
         if len(sys.argv) < 3:
-            print("Usage: graphify affected \"<node-or-label>\" [--relation R] [--depth N] [--graph path]", file=sys.stderr)
+            print("Usage: graphify affected \"<node-or-label>\" [--relation R] [--depth N] [--all] [--graph path]", file=sys.stderr)
             sys.exit(1)
         from graphify.affected import (
             DEFAULT_AFFECTED_RELATIONS,
@@ -2895,6 +2895,7 @@ def dispatch_command(cmd: str) -> None:
                 depth=depth,
                 root=graph_root,
                 seed=seed,
+                max_indirect=None if "--all" in args else 20,
             )
         )
     elif cmd in ("god-nodes", "god_nodes"):
@@ -5774,8 +5775,8 @@ def dispatch_command(cmd: str) -> None:
                     from graphify.watch import (
                         _context_salted_stub_ids,
                         _incremental_partners,
-                    )
                         partners_to_refresh,
+                    )
                     _neighbour_partners = _incremental_partners(
                         list(code_files),
                         {
