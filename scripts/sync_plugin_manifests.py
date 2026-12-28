@@ -10,12 +10,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def read_package_version(pyproject_path: Path | None = None) -> str:
-    """Read the package version string from pyproject.toml."""
+    """Read the published version from pyproject.toml.
+
+    A fork's local suffix (``0.9.137+dart.1``) is dropped: the plugins install
+    from PyPI, which only has the official release.
+    """
     text = (pyproject_path or ROOT / "pyproject.toml").read_text(encoding="utf-8")
     match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
     if not match:
         raise ValueError("Could not find version in pyproject.toml")
-    return match.group(1)
+    return match.group(1).partition("+")[0]
 
 
 def sync_manifests(version: str | None = None, root: Path | None = None) -> list[Path]:

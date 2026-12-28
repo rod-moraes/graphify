@@ -67,6 +67,13 @@ def test_bundled_plugin_skills_match_packaged_claude_skill():
         assert dst.read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
 
 
+def test_a_local_version_suffix_is_not_pinned(tmp_path):
+    """PyPI has no ``+dart.1`` build, so a manifest pinned to one could not install."""
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nversion = "0.9.137+dart.1"\n', encoding="utf-8")
+    assert read_package_version(pyproject) == "0.9.137"
+
+
 def test_sync_manifests_bumps_versions_in_isolated_copy(tmp_path):
     import shutil
 
