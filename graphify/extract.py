@@ -34,6 +34,7 @@ from .kotlin_dispatch import resolve_kotlin_interface_dispatch
 from .java_dispatch import resolve_java_interface_dispatch
 from .swift_dispatch import resolve_swift_protocol_dispatch
 from .blood_dispatch import resolve_blood_dispatch_calls
+from .dart_resolution import resolve_dart_references
 from .pascal_class_resolution import resolve_pascal_base_classes
 from .dfm_resolution import resolve_dfm_handlers
 from .pascal_resolution import resolve_pascal_inherited_calls
@@ -82,7 +83,7 @@ from graphify.extractors.csharp import (
     is_csharp_constructor_node,
     is_csharp_explicit_interface_node,
 )
-from graphify.extractors.dart import extract_dart  # noqa: F401
+from graphify.extractors.dart_ts import extract_dart  # noqa: F401
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm  # noqa: F401
 from graphify.extractors.elixir import extract_elixir  # noqa: F401
 from graphify.extractors.erlang import extract_erlang, resolve_erlang_remote_calls  # noqa: F401
@@ -12523,6 +12524,13 @@ register_language_resolver(
     LanguageResolver(
         "blood_dispatch", frozenset({".blood"}), resolve_blood_dispatch_calls
     )
+)
+# Dart: every edge between declarations. The tree-sitter extractor leaves an
+# outline of each file (`dart_facts`) that only means something next to the
+# others: what an import exposes, which class a name is, what a receiver's type
+# declares. Lives in graphify.dart_resolution.
+register_language_resolver(
+    LanguageResolver("dart_references", frozenset({".dart"}), resolve_dart_references)
 )
 # Go member-level interface dispatch: the same edge, but Go types satisfy an
 # interface implicitly, so graphify.go_dispatch infers the implementers from

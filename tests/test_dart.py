@@ -4,8 +4,8 @@ import sys
 import textwrap
 from pathlib import Path
 
-from graphify.extract import extract_dart, _make_id, _file_stem
-from graphify.extractors.dart import _parse_dartdoc
+from graphify.extract import _make_id, _file_stem
+from graphify.extractors.dart import _parse_dartdoc, extract_dart
 
 
 class TestDart(unittest.TestCase):

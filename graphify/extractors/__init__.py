@@ -16,7 +16,7 @@ from graphify.extractors.blade import extract_blade
 from graphify.extractors.blood_ts import extract_blood
 from graphify.extractors.cobol import extract_cobol
 from graphify.extractors.commonlisp import extract_commonlisp
-from graphify.extractors.dart import extract_dart
+from graphify.extractors.dart_ts import extract_dart
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm
 from graphify.extractors.elixir import extract_elixir
 from graphify.extractors.erlang import extract_erlang

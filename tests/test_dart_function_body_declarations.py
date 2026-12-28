@@ -23,7 +23,17 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
-from graphify.extract import extract, extract_dart
+import pytest
+
+from graphify.extract import extract
+from graphify.extractors import dart_ts
+from graphify.extractors.dart import extract_dart
+
+
+@pytest.fixture(autouse=True)
+def _without_the_grammar(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These rules belong to the regex extractor, the one used without the grammar."""
+    monkeypatch.setattr(dart_ts, "_load_language", lambda: None)
 
 _KEYWORDS = {"return", "await", "throw", "yield", "else"}
 
