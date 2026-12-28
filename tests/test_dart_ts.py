@@ -228,6 +228,13 @@ def test_a_syntax_error_that_loses_nothing_is_not_reported(
     assert "syntax errors" not in capsys.readouterr().err
 
 
+def test_a_local_function_is_not_a_lost_declaration(tmp_path: Path) -> None:
+    broken = "\n  final (:a, :b) = = 1;\n  void open() => a;\n  @@\n"
+    path = tmp_path / "a.dart"
+    path.write_text(f"void main() {{{broken}}}\n", encoding="utf-8")
+    assert "parse_errors" not in dart_ts.extract_dart(path)
+
+
 def test_parts_share_the_library_scope(tmp_path: Path) -> None:
     g = _Graph(tmp_path, {
         "lib/cart.dart": CART,

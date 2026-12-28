@@ -97,6 +97,9 @@ _VISIBLE_DECLARATION_RE = re.compile(
 )
 
 
+_TYPE_HEADER_RE = re.compile(r"(?:(?:abstract|sealed|base|interface|final|mixin)[ ]+)*(?:class|mixin|enum|extension)\b")
+
+
 def extract_dart(path: Path) -> dict:
     """Extract a Dart file, with the regex extractor when the grammar is absent."""
     language = _load_language()
@@ -1013,9 +1016,20 @@ class _FileExtractor:
         known = {n["label"].strip(".()") for n in self.nodes}
         text = self.source.decode("utf-8", errors="replace")
         for match in _VISIBLE_DECLARATION_RE.finditer(text):
-            if (match[1] or match[2]) not in known:
-                return text.count("\n", 0, match.start()) + 1
+            if (match[1] or match[2]) in known:
+                continue
+            row = text.count("\n", 0, match.start())
+            if not match[0].startswith(" ") or self.in_type(row):
+                return row + 1
         return 0
+
+    def in_type(self, row: int) -> bool:
+        """Whether the declaration around an indented ``row`` is a type. In a
+        function's body, what looks like a method is a local function."""
+        for line in reversed(self.lines[:row]):
+            if line[:1].isalpha() or line.startswith(("_", "$")):
+                return bool(_TYPE_HEADER_RE.match(line))
+        return True
 
     def units(self, children: list) -> list[list]:
         """Split a flat child list into declarations.
