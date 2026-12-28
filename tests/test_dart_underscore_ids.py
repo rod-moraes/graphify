@@ -90,3 +90,24 @@ def test_name_with_no_twin_keeps_its_id(tmp_path: Path) -> None:
     result = _extract(tmp_path, {"lib/foo.dart": "class A {\n  void _solo() {}\n}\n"})
     ids = _ids_by_label(result, "foo.dart")
     assert _one(ids, "_solo") == "lib_foo_solo"
+
+
+def test_a_name_that_normalizes_to_nothing_leaves_the_file_node_alone(tmp_path: Path) -> None:
+    """`Foo._()` used to take the bare file stem, the file node's own id."""
+    result = _extract(tmp_path, {"lib/foo.dart": (
+        "class Foo {\n  Foo._();\n  const Foo.__();\n  static final Foo $ = Foo._();\n}\n"
+        "final (_, kept) = pair();\n"
+    )})
+    labels = {n["label"] for n in result["nodes"]}
+    assert {"foo.dart", "Foo", "kept"} <= labels
+    assert not labels & {"_", "__", "$"}
+
+
+def test_modifiers_are_not_part_of_a_type(tmp_path: Path) -> None:
+    result = _extract(tmp_path, {"lib/foo.dart": (
+        "class Foo {\n  String get name => '';\n  static const Color tint = Color(1);\n"
+        "  Widget? get child => null;\n}\n"
+    )})
+    labels = {n["label"] for n in result["nodes"]}
+    assert {"Color", "Widget"} <= labels
+    assert not [label for label in labels if " " in label or label.endswith("?")]

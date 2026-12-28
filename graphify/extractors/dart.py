@@ -1096,15 +1096,19 @@ def extract_dart(path: Path) -> dict:
                 continue
 
         if single_name:
-            if single_name not in {"if", "for", "while", "switch", "catch", "return"}:
+            # A name of only `_`/`$` normalizes to nothing: its id would be the
+            # bare file stem, which is the file node's own.
+            if normalize_id(single_name) and single_name not in {"if", "for", "while", "switch", "catch", "return"}:
                 var_line = _line_at(m.start(2))
                 if not in_body:
                     var_nid = _make_id(stem, single_name)
                     add_node(var_nid, single_name, line=var_line)
                     add_edge(file_nid, var_nid, "defines", line=var_line)
 
-                if var_type and var_type not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "List", "Map", "Set", "void"}:
-                    clean_type = var_type.split("<")[0].split(".")[-1].strip()
+                # `static const Foo x` and `Foo get x` carry words that are not the type.
+                type_words = [w for w in var_type.split("<")[0].split() if w not in _DART_NON_TYPE_WORDS] if var_type else []
+                clean_type = type_words[-1].split(".")[-1].rstrip("?") if type_words else ""
+                if normalize_id(clean_type) and clean_type not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "List", "Map", "Set", "void"}:
                     if clean_type not in _active_type_params(m.start(1)):
                         type_nid = _make_id(clean_type)
                         add_node(type_nid, clean_type, source_file=None)
@@ -1115,7 +1119,7 @@ def extract_dart(path: Path) -> dict:
                 if ":" in name:
                     name = name.split(":")[-1].strip()
                 if re.match(r"^[a-zA-Z_]\w*$", name) and not re.match(r"^[A-Z]", name):
-                    if name not in {"if", "for", "while", "switch", "catch", "return"}:
+                    if normalize_id(name) and name not in {"if", "for", "while", "switch", "catch", "return"}:
                         var_nid = _make_id(stem, name)
                         add_node(var_nid, name, line=destructure_line)
                         add_edge(file_nid, var_nid, "defines", line=destructure_line)
@@ -1135,6 +1139,8 @@ def extract_dart(path: Path) -> dict:
             continue
         if re.match(r"^[A-Z]", name):
             continue
+        if not normalize_id(name):  # `Foo._()`: the id would be the file node's own
+            continue
         method_matches.append((m, name))
     # A function's id is the file stem plus its name, and `make_id` drops a
     # leading `_` and folds case, so the library-private `_dispose()` and
@@ -1147,7 +1153,7 @@ def extract_dart(path: Path) -> dict:
     # in a constructor call (`return _Page(`), not a function: it joins no group.
     method_names: dict[str, set[str]] = {}
     for _, name in method_matches:
-        if normalize_id(name) and not re.match(r"^_+[A-Z]", name):
+        if not re.match(r"^_+[A-Z]", name):
             method_names.setdefault(_make_id(stem, name), set()).add(name)
     method_groups = {nid: names for nid, names in method_names.items() if len(names) >= 2}
     for m, name in method_matches:
