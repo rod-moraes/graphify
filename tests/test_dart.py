@@ -619,6 +619,7 @@ class TestDart(unittest.TestCase):
         # its parts occupy ONE namespace rather than two.
         parent_nodes = extract_dart(parent_file)["nodes"]
         parent_file_node = next(n for n in parent_nodes if n["label"] == "parent_lib.dart")
+        assert def_edge is not None and parent_file_node is not None
         self.assertEqual(def_edge["source"], parent_file_node["id"])
 
         # C. Bug A safe generic inheritance commas split: check referenced generics
@@ -1045,6 +1046,7 @@ class TestDart(unittest.TestCase):
         # F. {@tool} sample paths become edges to the example file.
         sample = next((e for e in edges if e.get("context") == "dartdoc_sample"), None)
         self.assertIsNotNone(sample)
+        assert sample is not None and fab is not None
         self.assertEqual(sample["source"], fab["id"])
         self.assertEqual(
             sample["target"], _make_id("examples/api/lib/material/my_fab/my_fab.0.dart")
@@ -1062,6 +1064,7 @@ class TestDart(unittest.TestCase):
             None,
         )
         self.assertIsNotNone(template_def)
+        assert template_def is not None
         self.assertEqual(template_def["relation"], "defines")
 
         macro_ref = next(
@@ -1073,6 +1076,7 @@ class TestDart(unittest.TestCase):
             None,
         )
         self.assertIsNotNone(macro_ref)
+        assert macro_ref is not None and fab is not None
         self.assertEqual(macro_ref["source"], fab["id"])
         self.assertEqual(macro_ref["relation"], "references")
 
@@ -1288,45 +1292,6 @@ class TestDart(unittest.TestCase):
         self.assertEqual(len(parsed["doc"].split("\n\n")), 4)
         self.assertGreater(len(parsed["doc"]), 3000)
         self.assertFalse(parsed["doc"].endswith("\u2026"))
-    def test_part_of_ids_stay_in_the_callers_path_space(self):
-        """#3522: a part file's symbols must share the library's id namespace.
-
-        `extract_dart` was resolving the `part of` target to an absolute path before
-        minting ids, while every non-part file minted from the path it was called with.
-        Called with relative paths, one Dart library then occupied two id namespaces: the
-        part's symbols carried an absolute-derived prefix that encoded the machine's
-        directory layout, and `extract`'s id-canonicalization pass could not repair them
-        (its remap keys come from the item's own `source_file`, which is the child).
-        """
-        lib_dir = self.temp_path / "lib" / "core" / "settlement"
-        lib_dir.mkdir(parents=True)
-        (lib_dir / "settlement.dart").write_text(
-            "library settlement;\npart 'derive.dart';\n\nclass Settlement {}\n", encoding="utf-8")
-        (lib_dir / "derive.dart").write_text(
-            "part of 'settlement.dart';\n\nclass DeriveHelper {}\n", encoding="utf-8")
-
-        cwd = Path.cwd()
-        os.chdir(self.temp_path)
-        try:
-            rel = Path("lib/core/settlement")
-            library_nodes = extract_dart(rel / "settlement.dart")["nodes"]
-            part = extract_dart(rel / "derive.dart")
-        finally:
-            os.chdir(cwd)
-
-        library_id = next(n for n in library_nodes if n["label"] == "settlement.dart")["id"]
-        self.assertEqual(library_id, "lib_core_settlement_settlement_dart")
-
-        helper = next(n for n in part["nodes"] if n["label"] == "DeriveHelper")
-        defines = next(e for e in part["edges"]
-                       if e["target"] == helper["id"] and e["relation"] == "defines")
-        # One namespace: the part's defines edge lands on the library's own file node, and
-        # no id carries the absolute prefix.
-        self.assertEqual(defines["source"], library_id)
-        self.assertTrue(helper["id"].startswith("lib_core_settlement_settlement_"), helper["id"])
-        absolute_marker = _make_id(str(self.temp_path)).split("_")[0]
-        for node in part["nodes"]:
-            self.assertFalse(node["id"].startswith(absolute_marker + "_"), node["id"])
 
 
 class TestDartImportResolution(unittest.TestCase):

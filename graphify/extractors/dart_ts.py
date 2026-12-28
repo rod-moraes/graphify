@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
 from graphify.extractors.dart import _parse_dartdoc, extract_dart as _extract_dart_regex
@@ -591,8 +592,9 @@ class _FileExtractor:
             at = next((i for i, c in enumerate(low) if c.type == "relational_operator"), 0)
             if at and self.text(low[at]) == "<" and [c.type for c in low[at + 1:]] == ["identifier"]:
                 callee = self.one(low[:at])
-                waits = bool(callee) and callee[0] == "aw"
-                if waits:
+                waits = False
+                if callee and callee[0] == "aw":
+                    waits = True
                     callee = callee[1]
                 targ = ["", self.text(low[-1]), [], self.line(low[-1])]
                 args = [[None, e, 0] for e in self.seq(kids[2].children)]
@@ -1234,7 +1236,7 @@ class _FileExtractor:
 
     def members(self, units: list[list], decl: dict, at: int) -> None:
         owner = decl["i"]
-        flat: list[tuple[list, object, list]] = []
+        flat: list[tuple[list, Any, list]] = []
         names: list[str] = []
         ctor_docs: dict[str, dict] = {}
         for unit in units:

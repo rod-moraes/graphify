@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 _PACKAGE_NAME_RE = re.compile(r"^name:[ \t]*['\"]?([A-Za-z0-9_]+)", re.MULTILINE)
 
@@ -656,7 +657,9 @@ class _Body:
 
     def call(self, e, mode):
         callee, targs, args, line = e[1], e[2], e[3], e[4]
-        base = None
+        base: Any = None
+        got: Any
+
         if callee[0] == "m":
             base = self.ev(callee[1], _RECEIVER)
             got = self.access(base, callee[2], _CALL, callee[3], callee[1][0] == "th")
