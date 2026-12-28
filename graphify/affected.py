@@ -526,9 +526,9 @@ def format_affected(
     if relation_list != DEFAULT_AFFECTED_RELATIONS:
         lines.append(f"Relations: {', '.join(relation_list)}")
     lines.append(f"Depth: {depth}")
+    beyond = _uses_without_edge(graph, seed, relation_list, every=True)
     if not hits:
-        lines.append("No affected nodes found.")
-        return "\n".join(lines)
+        return "\n".join([*lines, *(beyond or ["No affected nodes found."])])
 
     for hit in hits:
         data = graph.nodes[hit.node_id]
@@ -542,7 +542,87 @@ def format_affected(
         lines.append(
             f"- {_node_label(graph, hit.node_id)} [{hit.via_relation}] {location}"
         )
-    return "\n".join(lines)
+    return "\n".join([*lines, *beyond])
+
+
+_MEMBER_RELATIONS = ("method", "contains")
+
+
+def _member_name(graph: nx.Graph, node: str) -> "tuple[str, bool] | None":
+    called = graph.nodes[node].get("called_as")
+    if not isinstance(called, dict) or not isinstance(called.get("name"), str):
+        return None
+    return called["name"], bool(called.get("extension"))
+
+
+def possible_uses(graph: nx.Graph, seed: str) -> dict[str, set[int]]:
+    """Lines, by file, that name a member like ``seed`` on a receiver whose type
+    was not found: each may be a use of it, and no edge says so.
+
+    A type is used without being named when one of its members is, so for a type
+    these are the uses of the member names no other type shares.
+    """
+    called = _member_name(graph, seed)
+    if called:
+        names = {called[0]: called[1]}
+    else:
+        own = {m: called for _, m, d in _out_edges(graph, seed)
+               if d.get("relation") in _MEMBER_RELATIONS and (called := _member_name(graph, m))}
+        if not own:
+            return {}
+        shared: dict[str, int] = {}
+        for node in graph.nodes:
+            other = _member_name(graph, node)
+            if other:
+                shared[other[0]] = shared.get(other[0], 0) + 1
+        names = {name: extension for name, extension in own.values() if shared[name] == 1}
+    found: dict[str, set[int]] = {}
+    for node, data in graph.nodes(data=True):
+        for key in ("unresolved_uses", "unresolved_extension_uses"):
+            kept = data.get(key)
+            if not isinstance(kept, dict):
+                continue
+            for name, extension in names.items():
+                if name in kept and (extension or key == "unresolved_uses"):
+                    path = str(data.get("source_file") or "") or _node_label(graph, node)
+                    found.setdefault(path, set()).update(kept[name])
+    return found
+
+
+def override_uses(graph: nx.Graph, seed: str) -> dict[str, set[int]]:
+    """Lines, by file, that override ``seed`` or use one of its overrides.
+
+    A call bound to the override does not run ``seed``, but the override has to
+    follow a change of signature, and its callers with it.
+    """
+    found: dict[str, set[int]] = {}
+    seen = {seed}
+    frontier = [seed]
+    while frontier:
+        nxt = []
+        for node in frontier:
+            for _, override, data in _out_edges(graph, node):
+                if data.get("relation") != "dispatches_to":
+                    continue
+                path = str(data.get("source_file") or graph.nodes[override].get("source_file") or "")
+                found.setdefault(path or _node_label(graph, override), set()).update(edge_lines(data))
+                if override not in seen:
+                    seen.add(override)
+                    nxt.append(override)
+        frontier = nxt
+    for override in seen - {seed}:
+        if any(d.get("relation") in _MEMBER_RELATIONS for _, _, d in _out_edges(graph, override)):
+            continue  # a type that overrides with a plain field: its uses say nothing of the field
+        for hit in affected_nodes(graph, override, depth=1):
+            found.setdefault(hit.via_file or "", set()).update(hit.via_lines)
+    return found
+
+
+def _out_edges(graph: nx.Graph, node: str) -> list[tuple[str, str, dict]]:
+    if isinstance(graph, nx.DiGraph):
+        return list(graph.out_edges(node, data=True))
+    return [(node, data.get("_tgt", other), data) for _, other, data in graph.edges(node, data=True)
+            if data.get("_src", node) == node]
 
 
 # Files listed in the short answer: those that use the node itself or, when none
@@ -550,7 +630,60 @@ def format_affected(
 # short list never reads as the whole one.
 _DIRECT_FILES = 60
 _OTHER_FILES = 3
+_MAYBE_FILES = 10  # possible uses are all listed up to here, and a few beyond
 _LINES_PER_FILE = 3
+
+
+def _file_rows(files: dict[str, set[int]], limit: int | None, home: str = "", first: "set[str] | None" = None) -> list[str]:
+    """One line per file, the ones in ``first`` and the busiest on top. Without a
+    limit, every file with every line."""
+    order = sorted(files, key=lambda path: (path not in (first or ()), -len(files[path]), path))
+    out = []
+    for path in order[:limit]:
+        lines = sorted(files[path])
+        shown = lines if limit is None else lines[:_LINES_PER_FILE]
+        where = ",".join(map(str, shown)) + (f"+{len(lines) - len(shown)}" if len(lines) > len(shown) else "")
+        name = "(its own file)" if path == home else path
+        out.append(f"{name}:{where}" if where else name)
+    return out
+
+
+def _file_section(title: str, files: dict[str, set[int]], limit: int | None, hint: str, home: str = "",
+                  first: "set[str] | None" = None) -> list[str]:
+    if not files:
+        return []
+    cut = "" if limit is None or len(files) <= limit else f", {limit or 'none'} listed ({hint})"
+    return [f"{title}: {len(files)} file{'s' if len(files) > 1 else ''}{cut}", *_file_rows(files, limit, home, first)]
+
+
+def possible_use_lines(graph: nx.Graph, seed: str, *, every: bool = False, all_hint: str = "--all") -> list[str]:
+    """The section on ``possible_uses``, empty when there is none. The files that
+    use the type that declares ``seed`` come first: they are the likeliest."""
+    files = possible_uses(graph, seed)
+    if not files:
+        return []
+    owners = [str(s) for s, _, d in graph.in_edges(seed, data=True) if d.get("relation") in _MEMBER_RELATIONS
+              ] if isinstance(graph, nx.DiGraph) else []
+    near = {hit.via_file or "" for owner in owners for hit in affected_nodes(graph, owner, depth=1)}
+    limit = None if every else _MAYBE_FILES if len(files) <= _MAYBE_FILES else _OTHER_FILES
+    home = str(graph.nodes[seed].get("source_file") or "")
+    return _file_section("May use it (receiver type not found)", files, limit, f"{all_hint} lists all", home, near)
+
+
+def _uses_without_edge(graph: nx.Graph, seed: str, relations: tuple[str, ...], *, every: bool = False,
+                       all_hint: str = "--all", listed: "set[str] | None" = None) -> list[str]:
+    """What an answer about ``seed`` has to say besides the edges that reach it."""
+    if not {"calls", "references"} & set(relations):
+        return []
+    home = str(graph.nodes[seed].get("source_file") or "")
+    overrides = {path: lines for path, lines in override_uses(graph, seed).items() if path not in (listed or ())}
+    out = _file_section("Override it or use an override", overrides, None if every else _OTHER_FILES,
+                        f"{all_hint} lists all", home)
+    out += possible_use_lines(graph, seed, every=every, all_hint=all_hint)
+    if _node_label(graph, seed).startswith(".operator"):
+        out.append("Uses written with the operator are not linked: search the code for them.")
+    return out
+
 
 # How languages name the member a construction call links to.
 _CONSTRUCTORS = frozenset({"__init__", "constructor", "__construct", "initialize", "new", "init"})
@@ -567,19 +700,23 @@ def format_affected_files(
     seed: str,
     *,
     relations: Iterable[str] = DEFAULT_AFFECTED_RELATIONS,
-    depth: int = 2,
+    depth: int | None = None,
+    every: bool = False,
     all_hint: str = "--all",
+    depth_hint: str = "--depth 2",
 ) -> str:
-    """The files affected by ``seed``, one line each: the short answer.
+    """The files affected by ``seed``, one line each.
 
     Files that use the node itself come first, then those that only touch a
-    member of it, then the ones reached through those. ``all_hint`` names the
-    option that leads to ``format_affected``.
+    member of it, then the uses no edge holds. Those reached through other files
+    are counted, and listed only when ``depth`` asks for them. ``every`` lifts the
+    limits; ``all_hint`` and ``depth_hint`` name the options that do each.
     """
     relation_list = tuple(relations)
+    reach = depth or 2
     home = str(graph.nodes[seed].get("source_file") or "")
     sections: tuple[dict[str, set[int]], ...] = ({}, {}, {})
-    for hit in affected_nodes(graph, seed, relations=relation_list, depth=depth):
+    for hit in affected_nodes(graph, seed, relations=relation_list, depth=reach):
         data = graph.nodes[hit.node_id]
         path = hit.via_file or str(data.get("source_file") or "") or _node_label(graph, hit.node_id)
         if hit.via_relation == "defines" and path == home:
@@ -596,26 +733,22 @@ def format_affected_files(
     out = [f"{_node_label(graph, seed)} {_format_location(graph.nodes[seed])}"]
     if relation_list != DEFAULT_AFFECTED_RELATIONS:
         out.append(f"Relations: {', '.join(relation_list)}")
-    if not any(sections):
-        out.append("No affected nodes found.")
-        return "\n".join(out)
-    titles = ("Use it", "Use only its members", f"Indirect (depth {depth})")
-    listed: set[str] = set()
-    for title, files in zip(titles, sections):
-        limit = _DIRECT_FILES if files is sections[0] else 0 if listed - {home} else _OTHER_FILES
-        rows = sorted((-len(lines), path) for path, lines in files.items() if path not in listed)
-        listed.update(path for _, path in rows)
-        if not rows:
-            continue
-        cut = f", {limit or 'none'} listed ({all_hint} lists all)" if len(rows) > limit else ""
-        out.append(f"{title}: {len(rows)} file{'s' if len(rows) > 1 else ''}{cut}")
-        for _, path in rows[:limit]:
-            lines = sorted(files[path])
-            more = f"+{len(lines) - _LINES_PER_FILE}" if len(lines) > _LINES_PER_FILE else ""
-            where = ",".join(map(str, lines[:_LINES_PER_FILE])) + more
-            shown = "(its own file)" if path == home else path
-            out.append(f"{shown}:{where}" if where else shown)
-    return "\n".join(out)
+    direct, members, indirect = sections
+    members = {path: lines for path, lines in members.items() if path not in direct}
+    body = _file_section("Use it", direct, None if every else _DIRECT_FILES, f"{all_hint} lists all", home)
+    body += _file_section("Use only its members", members,
+                          None if every else 0 if direct.keys() - {home} else _OTHER_FILES,
+                          f"{all_hint} lists all", home)
+    listed = direct.keys() | members.keys()
+    body += _uses_without_edge(graph, seed, relation_list, every=every, all_hint=all_hint, listed=set(listed))
+    indirect = {path: lines for path, lines in indirect.items() if path not in listed}
+    if depth is None:
+        if indirect:
+            body.append(f"Indirect: {len(indirect)} file{'s' if len(indirect) > 1 else ''}, not listed ({depth_hint})")
+    else:
+        body += _file_section(f"Indirect (depth {reach})", indirect, None if every else _DIRECT_FILES,
+                              f"{all_hint} lists all", home)
+    return "\n".join([*out, *(body or ["No affected nodes found."])])
 
 
 def _line_numbers(location: object) -> list[int]:

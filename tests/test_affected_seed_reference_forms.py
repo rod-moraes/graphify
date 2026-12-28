@@ -106,7 +106,7 @@ def _run_affected(monkeypatch, graph_path: str, query: str) -> int:
     """Run `graphify affected <query>` and return its exit code (0 when it returns)."""
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(
-        mainmod.sys, "argv", ["graphify", "affected", query, "--graph", graph_path, "--all"]
+        mainmod.sys, "argv", ["graphify", "affected", query, "--graph", graph_path, "--nodes"]
     )
     try:
         mainmod.main()

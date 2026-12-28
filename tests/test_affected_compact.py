@@ -49,7 +49,7 @@ def test_users_of_the_node_come_first_one_line_per_file() -> None:
         "lib/direct0.dart:10,11,12+2",
         "lib/direct1.dart:10,11,12+2",
         "Use only its members: 2 files, none listed (--all lists all)",
-        "Indirect (depth 2): 2 files, none listed (--all lists all)",
+        "Indirect: 2 files, not listed (--depth 2)",
     ]
 
 
@@ -64,7 +64,7 @@ def test_without_direct_users_some_of_the_next_section_is_listed() -> None:
     text = format_affected_files(_graph(direct=0, members=9), "Cart", all_hint="all=true")
     assert f"Use only its members: 9 files, {_OTHER_FILES} listed (all=true lists all)" in text
     assert text.count("lib/member") == _OTHER_FILES
-    assert "Indirect (depth 2): 2 files, none listed" in text
+    assert "Indirect: 2 files, not listed" in text
 
 
 def test_a_widely_used_node_stays_short_and_states_its_totals() -> None:
@@ -104,9 +104,47 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureF
     return cli
 
 
+def test_all_lists_every_direct_use_and_leaves_the_indirect_ones_counted() -> None:
+    G = _graph(direct=70, members=2, far=2)
+    text = format_affected_files(G, "Cart", every=True)
+    assert "Use it: 70 files\n" in text
+    assert "lib/direct69.dart:10,11,12,13,14\n" in text
+    assert "Use only its members: 2 files\nlib/member0.dart:30\nlib/member1.dart:30\n" in text
+    assert text.endswith("Indirect: 2 files, not listed (--depth 2)")
+    assert "--all" not in text
+
+
+def test_a_depth_lists_what_is_reached_through_other_files() -> None:
+    G = _graph(far=70)
+    assert f"Indirect (depth 2): 70 files, {_DIRECT_FILES} listed (--all lists all)" in format_affected_files(
+        G, "Cart", depth=2)
+    text = format_affected_files(G, "Cart", depth=2, every=True)
+    assert text.count("lib/far") == 70
+    assert "listed" not in text
+    assert "Indirect" not in format_affected_files(G, "Cart", depth=1)
+
+
+def test_all_is_only_suggested_when_a_direct_use_was_left_out() -> None:
+    assert "--all" not in format_affected_files(_graph(members=0), "Cart")
+    assert "--all" in format_affected_files(_graph(direct=61, members=0), "Cart")
+
+
+def test_explain_says_how_to_see_the_names_it_left_out_of_its_own_file() -> None:
+    from graphify.serve import _connections_by_file
+
+    G = _graph(direct=0, members=0, far=0)
+    for n in range(8):
+        G.add_node(f"own{n}", label=f"own{n}", source_file="lib/cart.dart", source_location=f"L{n + 10}")
+    lines = _connections_by_file(G, "Cart", [("out", f"own{n}", {"relation": "method"}) for n in range(8)], "--all")
+    assert lines == ["In its own file: own0, own1, own2, own3, own4, own5 +2 (--all lists all)"]
+
+
 def test_the_cli_is_short_unless_asked_for_all(run) -> None:
     assert "Use it: 30 files\n" in run("affected", "Cart")
-    assert "- member1 [calls] lib/member1.dart:L30" in run("affected", "Cart", "--all")
+    assert "lib/direct0.dart:10,11,12,13,14\n" in run("affected", "Cart", "--all")
+    assert "lib/far0.dart:40" not in run("affected", "Cart", "--all")
+    assert "lib/far0.dart:40" in run("affected", "Cart", "--all", "--depth", "2")
+    assert "- member1 [calls] lib/member1.dart:L30" in run("affected", "Cart", "--nodes")
 
 
 def test_explain_folds_many_connections_by_file(run) -> None:

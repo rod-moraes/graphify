@@ -29,7 +29,7 @@ def test_affected_cli_reverse_traverses_impact_edges(monkeypatch, tmp_path, caps
     monkeypatch.setattr(
         mainmod.sys,
         "argv",
-        ["graphify", "affected", "Foo", "--graph", str(graph_path), "--all"],
+        ["graphify", "affected", "Foo", "--graph", str(graph_path), "--nodes"],
     )
 
     mainmod.main()
@@ -50,7 +50,7 @@ def test_affected_cli_relation_filter_limits_reverse_traversal(monkeypatch, tmp_
     monkeypatch.setattr(
         mainmod.sys,
         "argv",
-        ["graphify", "affected", "Foo", "--relation", "calls", "--graph", str(graph_path), "--all"],
+        ["graphify", "affected", "Foo", "--relation", "calls", "--graph", str(graph_path), "--nodes"],
     )
 
     mainmod.main()
@@ -82,7 +82,7 @@ def test_affected_cli_forces_directed_on_undirected_graph(monkeypatch, tmp_path,
     monkeypatch.setattr(
         mainmod.sys,
         "argv",
-        ["graphify", "affected", "B", "--relation", "calls", "--graph", str(graph_path), "--all"],
+        ["graphify", "affected", "B", "--relation", "calls", "--graph", str(graph_path), "--nodes"],
     )
 
     mainmod.main()
@@ -114,7 +114,7 @@ def test_affected_cli_loads_edges_keyed_graph(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         mainmod.sys,
         "argv",
-        ["graphify", "affected", "Foo", "--graph", str(graph_path), "--all"],
+        ["graphify", "affected", "Foo", "--graph", str(graph_path), "--nodes"],
     )
 
     mainmod.main()
@@ -259,7 +259,7 @@ def test_affected_cli_source_file_path_uses_file_level_node(monkeypatch, tmp_pat
     monkeypatch.setattr(
         mainmod.sys,
         "argv",
-        ["graphify", "affected", source_file, "--graph", str(graph_path), "--all"],
+        ["graphify", "affected", source_file, "--graph", str(graph_path), "--nodes"],
     )
 
     mainmod.main()
@@ -293,7 +293,7 @@ def test_affected_reports_call_site_line_not_def_line(monkeypatch, tmp_path, cap
     gp = _write_callsite_graph(tmp_path)
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(mainmod.sys, "argv",
-                        ["graphify", "affected", "transition_state", "--graph", str(gp), "--all"])
+                        ["graphify", "affected", "transition_state", "--graph", str(gp), "--nodes"])
     mainmod.main()
     out = capsys.readouterr().out
     assert "apollo_pipeline_status.py:L158" in out, "must report the call SITE line (BUG1)"
@@ -309,7 +309,7 @@ def test_affected_falls_back_to_def_line_when_edge_has_no_location(monkeypatch, 
     gp = tmp_path / "graph.json"
     gp.write_text(json.dumps(json_graph.node_link_data(g, edges="links")), encoding="utf-8")
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
-    monkeypatch.setattr(mainmod.sys, "argv", ["graphify", "affected", "target", "--graph", str(gp), "--all"])
+    monkeypatch.setattr(mainmod.sys, "argv", ["graphify", "affected", "target", "--graph", str(gp), "--nodes"])
     mainmod.main()
     assert "a.py:L90" in capsys.readouterr().out
 
@@ -365,7 +365,7 @@ def test_affected_absolute_seed_resolves_via_graph_root_off_cwd(tmp_path, monkey
     monkeypatch.chdir(elsewhere)  # NOT the repo root — mimics an editor/script caller
     abs_seed = str(repo_root / "pkg" / "foo.py")
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
-    monkeypatch.setattr(mainmod.sys, "argv", ["graphify", "affected", abs_seed, "--graph", str(gp), "--all"])
+    monkeypatch.setattr(mainmod.sys, "argv", ["graphify", "affected", abs_seed, "--graph", str(gp), "--nodes"])
     mainmod.main()
 
     out = capsys.readouterr().out
@@ -392,7 +392,7 @@ def test_affected_absolute_seed_outside_root_misses_cleanly(tmp_path, monkeypatc
     outside_seed = str(tmp_path / "other-repo" / "pkg" / "foo.py")  # same basename, different tree
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(mainmod.sys, "argv",
-                        ["graphify", "affected", outside_seed, "--graph", str(gp), "--all"])
+                        ["graphify", "affected", outside_seed, "--graph", str(gp), "--nodes"])
     # An unmatched seed now exits EXIT_NOT_FOUND instead of 0 (#4792).
     with pytest.raises(SystemExit) as excinfo:
         mainmod.main()
@@ -422,7 +422,7 @@ def test_affected_absolute_seed_with_graph_not_under_out_dir(tmp_path, monkeypat
     abs_seed = str(repo_root / "pkg" / "foo.py")
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(mainmod.sys, "argv",
-                        ["graphify", "affected", abs_seed, "--graph", str(gp), "--all"])
+                        ["graphify", "affected", abs_seed, "--graph", str(gp), "--nodes"])
     mainmod.main()
 
     out = capsys.readouterr().out
@@ -444,7 +444,7 @@ def test_affected_lists_every_call_line_of_an_edge_ascending(monkeypatch, tmp_pa
     gp.write_text(json.dumps(json_graph.node_link_data(g, edges="links")), encoding="utf-8")
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(mainmod.sys, "argv",
-                        ["graphify", "affected", "callee.liquid", "--relation", "renders", "--graph", str(gp), "--all"])
+                        ["graphify", "affected", "callee.liquid", "--relation", "renders", "--graph", str(gp), "--nodes"])
     mainmod.main()
     out = capsys.readouterr().out
     assert "snippets/caller.liquid:L58,L100" in out
@@ -495,7 +495,7 @@ def test_affected_single_line_edge_keeps_plain_format(monkeypatch, tmp_path, cap
     gp = _write_callsite_graph(tmp_path)
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(mainmod.sys, "argv",
-                        ["graphify", "affected", "transition_state", "--graph", str(gp), "--all"])
+                        ["graphify", "affected", "transition_state", "--graph", str(gp), "--nodes"])
     mainmod.main()
     assert "apollo_pipeline_status.py:L158\n" in capsys.readouterr().out + "\n"
 

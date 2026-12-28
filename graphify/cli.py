@@ -2820,7 +2820,7 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(EXIT_NOT_FOUND)
     elif cmd == "affected":
         if len(sys.argv) < 3:
-            print("Usage: graphify affected \"<node-or-label>\" [--relation R] [--depth N] [--all] [--graph path]", file=sys.stderr)
+            print("Usage: graphify affected \"<node-or-label>\" [--relation R] [--depth N] [--all] [--nodes] [--graph path]", file=sys.stderr)
             sys.exit(1)
         from graphify.affected import (
             DEFAULT_AFFECTED_RELATIONS,
@@ -2831,7 +2831,7 @@ def dispatch_command(cmd: str) -> None:
         )
         query = sys.argv[2]
         graph_path = _default_graph_path()
-        depth = 2
+        depth: int | None = None
         relations: list[str] = []
         args = sys.argv[3:]
         i = 0
@@ -2881,7 +2881,7 @@ def dispatch_command(cmd: str) -> None:
                 i += 1
             else:
                 i += 1
-        if depth < 1:
+        if depth is not None and depth < 1:
             print("error: --depth must be >= 1", file=sys.stderr)
             sys.exit(1)
         gp = Path(graph_path).resolve()
@@ -2922,16 +2922,17 @@ def dispatch_command(cmd: str) -> None:
                 graph,
                 query,
                 relations=relations or DEFAULT_AFFECTED_RELATIONS,
-                depth=depth,
+                depth=depth or 2,
                 root=graph_root,
                 seed=seed,
             )
-            if "--all" in args
+            if "--nodes" in args
             else format_affected_files(
                 graph,
                 seed,
                 relations=relations or DEFAULT_AFFECTED_RELATIONS,
                 depth=depth,
+                every="--all" in args,
             )
         )
     elif cmd in ("god-nodes", "god_nodes"):
@@ -3498,6 +3499,11 @@ def dispatch_command(cmd: str) -> None:
                 sfile = edata.get("source_file") or ""
                 at = f" {sfile}:{loc}" if loc else ""
                 print(f"  {arrow} {G.nodes[nb].get('label', nb)} [{rel}] [{conf}]{at}")
+        from graphify.affected import possible_use_lines
+
+        possible = possible_use_lines(G, nid, every=show_all)
+        if possible:
+            print("\n" + "\n  ".join(possible))
         from graphify import querylog
         querylog.log_query(
             kind="explain",

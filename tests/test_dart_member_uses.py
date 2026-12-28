@@ -9,7 +9,8 @@ from pathlib import Path
 import networkx as nx
 import pytest
 
-from graphify.affected import format_affected_files, load_graph, resolve_seed
+import graphify.__main__ as mainmod
+from graphify.affected import format_affected, format_affected_files, load_graph, resolve_seed
 from graphify.extract import extract
 from graphify.extractors import dart_ts
 
@@ -117,6 +118,27 @@ def test_an_extension_with_the_only_member_of_that_name_is_linked(tmp_path: Path
     assert _links(graph, "Room.nooks") == [(4, "INFERRED")]
 
 
+def test_that_extension_is_not_linked_where_it_cannot_apply(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/spell.dart": SPELL,
+        "lib/text.dart": "import 'spell.dart';\nfinal a = 'x'.spelled();\n",
+        "lib/unseen.dart": "final a = Inks.blue.spelled();\n",
+    })
+    assert _links(graph, "InkSpelling.spelled") == []
+    # No import shows the extension, so it is only a possibility.
+    assert _answer(graph, "InkSpelling.spelled") == ["May use it (receiver type not found): 1 file", "lib/unseen.dart:1"]
+
+
+def test_a_member_two_types_declare_is_never_guessed(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/spell.dart": SPELL + "class Dye { String spelled() => ''; }\n",
+        "lib/use.dart": "import 'spell.dart';\nvoid f(x) => x.spelled();\n",
+    })
+    for name in ("InkSpelling.spelled", "Dye.spelled"):
+        assert _links(graph, name) == []
+        assert _answer(graph, name) == ["May use it (receiver type not found): 1 file", "lib/use.dart:2"]
+
+
 def test_nested_generics_and_maps_do_not_multiply_the_work(tmp_path: Path) -> None:
     import time
 
@@ -132,12 +154,44 @@ def test_nested_generics_and_maps_do_not_multiply_the_work(tmp_path: Path) -> No
     assert graph.number_of_nodes()
 
 
+def test_an_external_receiver_leaves_the_extension_a_candidate(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/spell.dart": SPELL + "extension Look on BuildContext { Font get font => Font(); }\n"
+                              "class Font { int get body => 1; }\nclass Theme { Font get font => Font(); }\n",
+        "lib/use.dart": "import 'spell.dart';\nfinal a = tester.element(1).font.body;\nint f(x) => x.font.body;\n",
+    })
+    # The external type may have a `font` of its own, so it is not linked, and
+    # what `font` gives stays unknown.
+    assert _links(graph, "Look.font") == _links(graph, "Font.body") == []
+    assert _answer(graph, "Look.font")[1:] == _answer(graph, "Font.body")[1:] == ["lib/use.dart:2,3"]
+    assert _answer(graph, "Theme.font")[1:] == ["lib/use.dart:3"]
+
+
+def test_a_name_external_types_also_have_is_not_taken_for_the_extension_s(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/room.dart": "extension Room on BuildContext { double get padding => 1; }\n",
+        "lib/use.dart": "import 'room.dart';\nfinal a = MediaQuery.of(1).padding;\n"
+                        "double f(BuildContext context) => context.padding;\n",
+        "lib/unseen.dart": "double f(EdgeBox box) => box.padding;\nint g({List<int>? m}) => [1].map((int m) => m).first;\n",
+    })
+    assert _links(graph, "Room.padding") == [(3, "INFERRED")]
+    assert "lib/use.dart:2" in _answer(graph, "Room.padding")
+
+
 def test_a_known_external_receiver_is_no_use_of_a_class_member(tmp_path: Path) -> None:
     graph = _graph(tmp_path, {
         "lib/shapes.dart": SHAPES,
         "lib/use.dart": "import 'shapes.dart';\nvoid f(Harbor h) { h.sail(); Boats.big.sail(); h.dock.sail(); }\n",
     })
     assert _answer(graph, "Ship.sail") == ["No affected nodes found."]
+
+
+def test_generated_code_can_hand_back_what_the_project_declares(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/shapes.dart": SHAPES,
+        "lib/use.dart": "import 'shapes.dart';\nclass Bay with _$Bay { void f() { ship.sail(); this.ship.sail(); } }\n",
+    })
+    assert _answer(graph, "Ship.sail")[0] == "May use it (receiver type not found): 1 file"
 
 
 def test_a_field_that_implements_a_member_stands_for_it(tmp_path: Path) -> None:
@@ -149,9 +203,88 @@ def test_a_field_that_implements_a_member_stands_for_it(tmp_path: Path) -> None:
     assert _answer(graph, "Style.tone") == ["Use it: 2 files", "lib/card.dart:3", "lib/use.dart:2"]
 
 
+def test_the_uses_of_an_override_are_told_apart(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/port.dart": "abstract class Port { void open(); }\n",
+        "lib/sea.dart": "import 'port.dart';\nclass SeaPort implements Port {\n  void open() {}\n}\n",
+        "lib/use.dart": "import 'sea.dart';\nvoid f(SeaPort p) => p.open();\n",
+    })
+    assert _answer(graph, "Port.open") == ["Override it or use an override: 2 files", "lib/sea.dart:3", "lib/use.dart:2"]
+
+
 def test_an_object_pattern_uses_the_members_it_reads(tmp_path: Path) -> None:
     graph = _graph(tmp_path, {
         "lib/shapes.dart": SHAPES,
         "lib/use.dart": "import 'shapes.dart';\nvoid f(Object o) {\n  if (o case Ship(:final flag)) print(flag);\n}\n",
     })
     assert _links(graph, "Ship.flag") == [(3, "INFERRED")]
+
+
+def test_calling_an_object_uses_its_call_method(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/send.dart": "class Send { int call() => 1; }\n",
+        "lib/use.dart": "import 'send.dart';\nvoid f(Send send, other) { send(); other(); }\n",
+    })
+    assert _links(graph, "Send.call") == [(2, "INFERRED")]
+    assert "May use it (receiver type not found): 1 file" in _answer(graph, "Send.call")
+
+
+# --- what the answers say -----------------------------------------------------
+
+
+@pytest.fixture
+def many(tmp_path: Path) -> Path:
+    """`Ship.sail` used once by type and by twelve files with no type at all."""
+    _graph(tmp_path, {
+        "lib/shapes.dart": SHAPES,
+        "lib/known.dart": "import 'shapes.dart';\nvoid f(Ship s, x) { s.sail();\n x.sail(); }\n",
+        **{f"lib/loose{n:02}.dart": "void f(x) => x.sail();\n" for n in range(12)},
+    })
+    return tmp_path / "graph.json"
+
+
+def test_possible_uses_show_their_total_and_a_few_likely_files(many: Path) -> None:
+    graph = load_graph(many)
+    assert _answer(graph, "Ship.sail") == [
+        "Use it: 1 file", "lib/known.dart:2",
+        "May use it (receiver type not found): 13 files, 3 listed (--all lists all)",
+        "lib/known.dart:3", "lib/loose00.dart:1", "lib/loose01.dart:1",
+    ]
+    assert len(_answer(graph, "Ship.sail", every=True)) == 2 + 1 + 13
+    seed = resolve_seed(graph, "Raft.sail")
+    assert seed is not None
+    per_node = format_affected(graph, "Raft.sail", seed=seed)
+    assert "No affected nodes found." not in per_node
+    assert "May use it (receiver type not found): 13 files" in per_node
+
+
+def test_a_type_answers_for_the_names_only_it_declares(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/shapes.dart": SHAPES,
+        "lib/use.dart": "void f(x) {\n  x.sail();\n  x.flag;\n}\n",
+    })
+    assert _answer(graph, "Ship") == ["May use it (receiver type not found): 1 file", "lib/use.dart:3"]
+    assert _answer(graph, "Raft") == ["No affected nodes found."]
+
+
+def test_an_operator_says_its_uses_are_not_linked(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {"lib/sum.dart": "class Sum { Sum operator +(Sum other) => this; }\n"})
+    seed = next(n for n, d in graph.nodes(data=True) if d["label"].startswith(".operator"))
+    text = format_affected_files(graph, seed)
+    assert "not linked: search the code" in text
+    assert "No affected nodes found." not in text
+
+
+def test_the_cli_shows_possible_uses(many: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+
+    def run(*argv: str) -> str:
+        monkeypatch.setattr(mainmod.sys, "argv", ["graphify", *argv, "--graph", str(many)])
+        mainmod.main()
+        return capsys.readouterr().out
+
+    for command in ("affected", "explain"):
+        short, full = run(command, "Raft.sail"), run(command, "Raft.sail", "--all")
+        assert "May use it (receiver type not found): 13 files, 3 listed (--all lists all)" in short
+        assert short.count("lib/loose") == 2
+        assert full.count("lib/loose") == 12

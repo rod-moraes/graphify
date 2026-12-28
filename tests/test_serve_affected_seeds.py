@@ -91,7 +91,7 @@ def test_tools_list_exposes_affected_and_seeds(mcp):
 
 def test_affected_lists_callers_of_a_symbol(mcp):
     client, headers = mcp
-    text = _call(client, headers, "affected", {"target": "helper()", "all": True}, 2)
+    text = _call(client, headers, "affected", {"target": "helper()", "nodes": True}, 2)
     assert text.startswith("Affected nodes for helper()")
     assert "run_app()" in text
 
@@ -118,11 +118,40 @@ def test_get_neighbors_folds_many_by_file_unless_asked_for_all(tmp_path):
         assert full.count("  <-- c") == 12
 
 
+def test_uses_without_an_edge_are_shown_like_on_the_cli(tmp_path):
+    graph = {"directed": True, "edges": [], "nodes": [
+        {"id": "m", "label": ".sail()", "source_file": "ship.dart", "called_as": {"name": "sail"}}, *(
+            {"id": f"u{n}", "label": f"u{n}()", "source_file": f"u{n:02}.dart", "unresolved_uses": {"sail": [n + 1]}}
+            for n in range(12))]}
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    with TestClient(serve_mod._build_http_app(str(path), json_response=True), base_url="http://127.0.0.1") as client:
+        headers = _session(client)
+        for tool, key in (("affected", "target"), ("get_neighbors", "label")):
+            short = _call(client, headers, tool, {key: "m"}, 2)
+            assert "May use it (receiver type not found): 12 files, 3 listed (all=true lists all)" in short
+            assert "u00.dart:1" in short and "No affected nodes found" not in short
+            assert _call(client, headers, tool, {key: "m", "all": True}, 3).count(".dart:") >= 12
+
+
+def test_the_depth_decides_whether_indirect_files_are_listed(tmp_path):
+    graph = {"directed": True, "nodes": [{"id": n, "label": n, "source_file": f"{n}.py"} for n in "abc"], "edges": [
+        {"source": s, "target": t, "relation": "calls", "source_file": f"{s}.py", "source_location": "L1"}
+        for s, t in ("ba", "cb")]}
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    with TestClient(serve_mod._build_http_app(str(path), json_response=True), base_url="http://127.0.0.1") as client:
+        headers = _session(client)
+        text = _call(client, headers, "affected", {"target": "a", "all": True}, 2)
+        assert text.endswith("Indirect: 1 file, not listed (depth=2)")
+        assert "c.py:1" in _call(client, headers, "affected", {"target": "a", "all": True, "depth": 2}, 3)
+
+
 def test_affected_accepts_a_repo_relative_file_path(mcp):
     client, headers = mcp
     # Resolves through the graph root derived from <root>/graphify-out/graph.json,
     # the same rule as the CLI.
-    text = _call(client, headers, "affected", {"target": "lib.py", "all": True}, 2)
+    text = _call(client, headers, "affected", {"target": "lib.py", "nodes": True}, 2)
     assert text.startswith("Affected nodes for")
     assert "run_app()" in text
 
@@ -141,7 +170,7 @@ def test_affected_absolute_path_uses_the_shared_graph_root(tmp_path):
     with TestClient(app, base_url="http://127.0.0.1") as client:
         headers = _session(client)
         target = str(project / "lib.py")
-        text = _call(client, headers, "affected", {"target": target, "all": True}, 2)
+        text = _call(client, headers, "affected", {"target": target, "nodes": True}, 2)
         assert text.startswith("Affected nodes for")
         assert "run_app()" in text
         seeded = _call(client, headers, "query_graph", {"question": "zzqx", "seeds": [target]}, 3)

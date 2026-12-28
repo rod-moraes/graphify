@@ -3469,7 +3469,8 @@ def _connections_by_file(G: nx.Graph, nid: str, connections: list[tuple[str, str
                 relations.append("some inferred")
             tag = f" [{sanitize_label(', '.join(relations))}]" if relations else ""
             if rank == 0:
-                out.append(f"{title}: {text}{tag}")
+                more = f" ({all_hint} lists all)" if len(names) > shown else ""
+                out.append(f"{title}: {text}{tag}{more}")
                 continue
             # Lines are in the file that holds the relation: the user's.
             lines = sorted({n for _, d in rows for n in edge_lines(d)}) if rank == 1 else []
@@ -3619,14 +3620,17 @@ def _build_server(graph_path: str):
                 description=(
                     "Reverse traversal: list the nodes that would be impacted by changing a node "
                     "(callers, importers, referencing files). Like `graphify affected`: one line per "
-                    "file, with the real totals; `all` lists every node and line."
+                    "file, with the real totals. `all` lists every direct use; `depth` also lists "
+                    "what is reached through other files. A member's possible uses, whose receiver "
+                    "type was not found, come apart: check them in the code."
                 ),
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "target": {"type": "string", "description": "Node id, unique label, or file path"},
-                        "depth": {"type": "integer", "default": 2, "description": "Reverse traversal depth"},
-                        "all": {"type": "boolean", "default": False, "description": "List every node and line (can be very long)"},
+                        "depth": {"type": "integer", "description": "List uses up to this many steps away (default: direct ones, with the count of those at 2)"},
+                        "all": {"type": "boolean", "default": False, "description": "List every direct use, with no limit of files or lines"},
+                        "nodes": {"type": "boolean", "default": False, "description": "One line per node with its relation, instead of per file (can be very long)"},
                         "relations": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -3894,9 +3898,11 @@ def _build_server(graph_path: str):
                 return _ambiguity_message(G, target, rivals)
             return f"No unique node match for {target}"
         assert G is not None and depth is not None
-        if not arguments.get("all"):
+        if not arguments.get("nodes"):
             return format_affected_files(
-                G, seed, relations=relations or DEFAULT_AFFECTED_RELATIONS, depth=depth, all_hint="all=true",
+                G, seed, relations=relations or DEFAULT_AFFECTED_RELATIONS,
+                depth=None if arguments.get("depth") is None else depth, every=bool(arguments.get("all")),
+                all_hint="all=true", depth_hint="depth=2",
             )
         return format_affected(
             G,
@@ -3983,6 +3989,10 @@ def _build_server(graph_path: str):
             lines[0] = f"{lines[0][:-1]} ({len(listed)}, by file):"
             listed = _neighbors_by_file(G, nid, rel_filter)
         lines.extend(listed)
+        if not rel_filter and G is not None and nid is not None:
+            from graphify.affected import possible_use_lines
+
+            lines.extend(possible_use_lines(G, nid, every=bool(arguments.get("all")), all_hint="all=true"))
         budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
         if err is not None:
             return err
