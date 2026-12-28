@@ -1,7 +1,7 @@
 # Este fork
 
 Graphify oficial 0.9.137 com suporte melhor a Dart e respostas mais curtas em
-`query`, `affected` e `explain`. Versão `0.9.137+dart.3`, licença Apache-2.0, a
+`query`, `affected` e `explain`. Versão `0.9.137+dart.4`, licença Apache-2.0, a
 mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
 
 ## O que muda
@@ -31,7 +31,9 @@ mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
 - `affected` e `explain` de um membro Dart mostram em "May use it (receiver type not
   found)" os arquivos que podem usá-lo, com a linha e o total. Quem usa uma
   sobrescrita dele também aparece à parte. "No affected nodes found" só sai quando
-  não há ligação nem candidato.
+  não há ligação, candidato nem aviso.
+- A resposta avisa quando o membro sobrescreve algo de fora do projeto, quando é um
+  construtor com o nome de um campo e quando o nome pedido pode ser um campo sem nó.
 - `explain` e a ferramenta `get_neighbors` do MCP juntam por arquivo quando há
   mais de 5 ligações.
 - Os totais são sempre os reais. `affected --all` (no MCP, `all: true`) lista todos
@@ -53,7 +55,15 @@ mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
 - Uso escrito com operador (`a + b`, `a == b`) não vira ligação nem candidato. A
   resposta de um `operator` avisa isso.
 - Campo comum sem documentação não vira nó. Quem só lê esse campo, sem citar a
-  classe, não aparece em `affected`.
+  classe, não aparece em `affected`. O caminho é o `grep`, e a resposta diz isso.
+- Chamada feita pelo tipo externo (`Repo` de um pacote) não aparece no membro do
+  projeto que o sobrescreve. A resposta avisa.
+- Membro de extensão só vira ligação quando o tipo do receptor é o estendido. Com
+  receptor externo ou `dynamic`, é candidato.
+- Atalho com ponto (`final Cor c = .nova()`) e extensão sobre `Type` (`(Foo).nome()`)
+  não viram ligação nem candidato, e não há aviso.
+- Dois membros que chamam um ao outro dividem uma ligação no grafo agrupado, e um
+  dos sentidos pode faltar.
 - Sem o extra, o nome do pacote fica em memória: num processo longo (`watch`,
   MCP), renomear o pacote no `pubspec.yaml` só vale depois de reiniciar.
 - Com dois pacotes de mesmo nome, o import `package:` feito por um terceiro pacote
