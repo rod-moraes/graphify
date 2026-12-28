@@ -145,6 +145,14 @@ def test_a_prefixed_name_and_a_conditional_import(tmp_path: Path) -> None:
     assert {("use.dart", "stub.dart"), ("use.dart", "io.dart")} <= g.edges("imports")
 
 
+def test_a_relative_import_stops_at_the_package_root(tmp_path: Path) -> None:
+    graph = _Graph(tmp_path, {
+        "lib/shared/lamp.dart": "class Lamp {}\n",
+        "lib/a/b/room.dart": "import '../../../../shared/lamp.dart';\nfinal Lamp lamp = Lamp();\n",
+    })
+    assert ("room.dart", "lamp.dart") in graph.edges("imports", "imports_from")
+
+
 def test_parts_share_the_library_scope(tmp_path: Path) -> None:
     g = _Graph(tmp_path, {
         "lib/cart.dart": CART,

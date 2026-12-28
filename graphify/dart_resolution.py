@@ -156,8 +156,16 @@ class _Resolver:
             return self.by_path.get(f"{root}/lib/{rest}") if root else None
         if ":" in uri.split("/", 1)[0]:
             return None
-        joined = os.path.normpath(os.path.join(os.path.dirname(file.path), uri))
-        return self.by_path.get(joined.replace("\\", "/"))
+        directory = os.path.dirname(file.path).replace("\\", "/")
+        package = self.package_of(os.path.dirname(file.path))
+        lib = package[1].replace("\\", "/").rstrip("/") + "/lib" if package else None
+        if lib and f"{directory}/".startswith(f"{lib}/"):
+            # Under lib/ the base is a `package:` URI, where a `..` too many stops
+            # at the package root instead of leaving lib/.
+            joined = lib + os.path.normpath(f"{directory[len(lib):]}/{uri}".replace("//", "/")).replace("\\", "/")
+        else:
+            joined = os.path.normpath(f"{directory}/{uri}").replace("\\", "/")
+        return self.by_path.get(joined)
 
     def link_libraries(self) -> None:
         for file in self.files:
