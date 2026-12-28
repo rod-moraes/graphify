@@ -1,7 +1,7 @@
 # Este fork
 
 Graphify oficial 0.9.137 com suporte melhor a Dart e respostas mais curtas em
-`query`, `affected` e `explain`. Versão `0.9.137+dart.2`, licença Apache-2.0, a
+`query`, `affected` e `explain`. Versão `0.9.137+dart.3`, licença Apache-2.0, a
 mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
 
 ## O que muda
@@ -14,6 +14,8 @@ mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
 - Uma segunda etapa (`dart_resolution.py`) liga cada uso à declaração, seguindo
   imports, exports, `show`/`hide`, prefixos, `part`, herança, extensões e o tipo
   de quem recebe a chamada. Um uso vira ligação, não uma cópia do nó.
+- Uso de membro cujo receptor ficou sem tipo não some: fica guardado no nó do
+  arquivo, com o nome do membro e a linha.
 - Comentários `///` entram no grafo e na busca.
 - `Foo._()` não toma mais o lugar do nó do arquivo.
 - Arquivo com erro de sintaxe que perde declarações aparece no aviso, com a linha.
@@ -26,10 +28,15 @@ mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
   arquivo e usa 1000 tokens por padrão (eram 2000; `--budget` muda).
 - `affected` mostra uma linha por arquivo, até 60 dos que usam o próprio nó. Quem
   só usa um membro dele e quem é atingido de forma indireta aparece contado à parte.
+- `affected` e `explain` de um membro Dart mostram em "May use it (receiver type not
+  found)" os arquivos que podem usá-lo, com a linha e o total. Quem usa uma
+  sobrescrita dele também aparece à parte. "No affected nodes found" só sai quando
+  não há ligação nem candidato.
 - `explain` e a ferramenta `get_neighbors` do MCP juntam por arquivo quando há
   mais de 5 ligações.
-- Os totais são sempre os reais. `--all` (no MCP, `all: true`) mostra tudo, uma
-  linha por nó.
+- Os totais são sempre os reais. `affected --all` (no MCP, `all: true`) lista todos
+  os usos diretos, uma linha por arquivo; `--depth 2` acrescenta os indiretos e
+  `--nodes` volta à resposta de uma linha por nó.
 - Nome ambíguo lista as opções com arquivo e linha.
 
 **Atualização**
@@ -41,6 +48,10 @@ mesma do [projeto oficial](https://github.com/Graphify-Labs/graphify).
 
 ## Limites
 
+- "May use it" reúne usos do mesmo nome, e a maioria costuma ser de outro tipo.
+  Confira a linha antes de contar com ela.
+- Uso escrito com operador (`a + b`, `a == b`) não vira ligação nem candidato. A
+  resposta de um `operator` avisa isso.
 - Campo comum sem documentação não vira nó. Quem só lê esse campo, sem citar a
   classe, não aparece em `affected`.
 - Sem o extra, o nome do pacote fica em memória: num processo longo (`watch`,
@@ -78,8 +89,8 @@ git fetch upstream v8
 git merge upstream/v8
 ```
 
-1. Nos conflitos de versão, use a do oficial com `+dart.1` em `pyproject.toml` e rode `uv lock`.
+1. Nunca repita uma versão: o cache de extração é separado por ela. Se a versão
+   oficial mudou, comece em `+dart.1`. Se é a mesma, ou se só o extrator mudou, some
+   1 ao número atual. Troque em `pyproject.toml` e rode `uv lock`.
 2. Rode `python scripts/sync_plugin_manifests.py`, `ruff check graphify tests` e `pytest`.
-3. Se mudar o extrator sem trocar de versão oficial, suba o número (`+dart.3`):
-   o cache de extração é separado por versão.
-4. Depois do commit do código, troque o `SHA` da instalação, em outro commit.
+3. Depois do commit do código, troque o `SHA` da instalação, em outro commit.
