@@ -334,6 +334,71 @@ def test_the_cli_shows_possible_uses(many: Path, monkeypatch: pytest.MonkeyPatch
         assert full.count("lib/loose") == 12
 
 
+def test_a_super_call_outlives_a_graph_with_one_edge_per_pair(tmp_path: Path) -> None:
+    """The clustered graph is undirected: the override's edge and the call to the
+    member it overrides share a pair of nodes."""
+    from networkx.readwrite import json_graph
+
+    from graphify.build import build_from_json
+
+    _graph(tmp_path, {
+        "lib/shapes.dart": SHAPES,
+        "lib/boat.dart": "import 'shapes.dart';\nclass Tug extends Ship {\n  @override\n"
+                        "  void sail() {\n    super.sail();\n  }\n}\n",
+    })
+    raw = json.loads((tmp_path / "graph.json").read_text(encoding="utf-8"))
+    built = build_from_json({"nodes": raw["nodes"], "edges": raw["links"]}, root=tmp_path)
+    data = json_graph.node_link_data(built, edges="links")
+    for link in data["links"]:
+        link["source"], link["target"] = link.pop("_src"), link.pop("_tgt")
+    (tmp_path / "graph.json").write_text(json.dumps(data), encoding="utf-8")
+    assert _answer(load_graph(tmp_path / "graph.json"), "Ship.sail") == ["Use it: 1 file", "lib/boat.dart:5"]
+
+
+OUTSIDE = "Overrides a member declared outside the project: calls through that type are not listed."
+
+
+def test_an_override_of_an_external_member_says_what_is_not_listed(tmp_path: Path) -> None:
+    graph = _graph(tmp_path, {
+        "lib/a.dart": """\
+            class Desk implements Store, Shape {
+              @override void fetch() {}
+              @override void draw() {}
+              void extra() {}
+            }
+            abstract class Shape { void draw(); }
+            class Lamp extends Desk { @override void fetch() {} }
+        """,
+        "lib/use.dart": "import 'package:store/store.dart';\nvoid f(Store s) => s.fetch();\n",
+    })
+    assert _answer(graph, "Lamp.fetch") == [OUTSIDE]
+    assert OUTSIDE in _answer(graph, "Desk.fetch")
+    assert OUTSIDE not in _answer(graph, "Desk.draw") + _answer(graph, "Desk.extra") + _answer(graph, "Desk")
+
+
+def test_a_field_with_no_node_is_explained(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    graph = _graph(tmp_path, {
+        "lib/a.dart": "class Trip {\n  final String? fault;\n  final int stops = 0;\n  Trip({this.fault});\n"
+                      "  factory Trip.fault(String m) => Trip(fault: m);\n  factory Trip.empty() => Trip();\n}\n",
+        "lib/use.dart": "import 'a.dart';\nvoid f(Trip t) => print(t.fault);\n",
+    })
+    assert _answer(graph, "Trip.fault") == [
+        "This is the constructor. The field fault is not in the graph, nor is who reads it: search the code."]
+    assert _answer(graph, "Trip.empty") == ["No affected nodes found."]
+    for name, told in (("Trip.stops", True), ("Nobody.stops", False)):
+        monkeypatch.setattr("sys.argv", ["graphify", "affected", name, "--graph", str(tmp_path / "graph.json")])
+        with pytest.raises(SystemExit) as stop:
+            mainmod.main()
+        assert stop.value.code == 4
+        assert ("A Dart field with no doc comment is not" in capsys.readouterr().err) == told
+
+
+@pytest.mark.parametrize("name", ["Sum.operator +", "Sum.operator+()", ".operator+()"])
+def test_an_operator_is_found_as_it_is_written(tmp_path: Path, name: str) -> None:
+    graph = _graph(tmp_path, {"lib/a.dart": "class Sum { Sum operator +(Sum o) => o; Sum operator -(Sum o) => o; }\n"})
+    assert _answer(graph, name) == ["Uses written with the operator are not linked: search the code for them."]
+
+
 def test_a_relational_pattern_uses_the_member_it_tests(tmp_path: Path) -> None:
     graph = _graph(tmp_path, {
         "lib/a.dart": "class Coin { int get worth => 1; }\n",

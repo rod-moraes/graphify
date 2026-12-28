@@ -2827,6 +2827,7 @@ def dispatch_command(cmd: str) -> None:
             format_affected,
             format_affected_files,
             load_graph,
+            no_match_message,
             resolve_seed_outcome,
         )
         query = sys.argv[2]
@@ -2915,7 +2916,7 @@ def dispatch_command(cmd: str) -> None:
 
                 print(_ambiguity_message(graph, query, rivals), file=sys.stderr)
                 sys.exit(EXIT_AMBIGUOUS)
-            print(f"No unique node match for {query}", file=sys.stderr)
+            print(no_match_message(graph, query), file=sys.stderr)
             sys.exit(EXIT_NOT_FOUND)
         print(
             format_affected(

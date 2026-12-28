@@ -3875,6 +3875,7 @@ def _build_server(graph_path: str):
             DEFAULT_AFFECTED_RELATIONS,
             format_affected,
             format_affected_files,
+            no_match_message,
             resolve_seed_outcome,
         )
 
@@ -3896,7 +3897,7 @@ def _build_server(graph_path: str):
         if seed is None:
             if rivals:
                 return _ambiguity_message(G, target, rivals)
-            return f"No unique node match for {target}"
+            return no_match_message(G, target)
         assert G is not None and depth is not None
         if not arguments.get("nodes"):
             return format_affected_files(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,6 +215,11 @@ def resolve_seed(graph: nx.Graph, query: str, root: Path | None = None) -> str |
     query = query.rstrip("/\\") or query
     if query in graph:
         return query
+    operator = re.fullmatch(r"(?:(\w+)\.)?\.?operator\s*([^\w\s]+?)\s*(?:\(\))?", query)
+    if operator:  # `Money.operator +`: no name in it for the tiers below
+        found = [str(n) for n, d in graph.nodes(data=True) if d.get("label") == f".operator{operator[2]}()"
+                 and (not operator[1] or any(_node_label(graph, owner) == operator[1] for owner in _owners(graph, str(n))))]
+        return found[0] if len(found) == 1 else None
     # `path::Symbol` and dotted Python names resolve exactly as `explain` does
     # (#4792); checked before the label tiers, which cannot express them.
     qualified = resolve_reference_forms(graph, query)
@@ -455,7 +461,7 @@ def affected_nodes(
                         incoming.append((data["_src"], current, data))
                 else:
                     incoming.append((neighbor, current, data))
-        for source, _target, data in incoming:
+        for source, _target, data in (*incoming, *_uses_by_overrides(graph, current)):
             relation = str(data.get("relation", ""))
             if relation not in relation_set:
                 continue
@@ -482,6 +488,19 @@ def affected_nodes(
                 queue.append((source, current_depth + 1))
 
     return hits
+
+
+def no_match_message(graph: nx.Graph, query: str) -> str:
+    """What to say of a ``query`` that names no node. A plain Dart field has none."""
+    message = f"No unique node match for {query}"
+    owner, _, member = query.rpartition(".")
+    owner = owner.rpartition(".")[2]
+    if owner and member.isidentifier() and any(
+            d.get("label") == owner and str(d.get("source_file") or "").endswith(".dart")
+            for _, d in graph.nodes(data=True)):
+        message += (f"\n{owner} is in the graph. A Dart field with no doc comment is not: "
+                    f"to see who uses it, search the code (grep -rnw {member}).")
+    return message
 
 
 def resolve_seed_outcome(
@@ -519,7 +538,7 @@ def format_affected(
     if seed is None:
         seed = resolve_seed(graph, query, root)
     if seed is None:
-        return f"No unique node match for {query}"
+        return no_match_message(graph, query)
 
     hits = affected_nodes(graph, seed, relations=relation_list, depth=depth)
     lines = [f"Affected nodes for {_node_label(graph, seed)}"]
@@ -618,6 +637,24 @@ def override_uses(graph: nx.Graph, seed: str) -> dict[str, set[int]]:
     return found
 
 
+def _uses_by_overrides(graph: nx.Graph, node: str) -> list[tuple[str, str, dict]]:
+    """The uses of ``node`` by its own overrides (`super.pay()`), which the edge
+    between the two carries: most graphs keep one edge per pair of nodes."""
+    out = []
+    for _, override, data in _out_edges(graph, node):
+        use = data.get("override_uses_base")
+        if isinstance(use, dict) and use.get("lines"):
+            sites = [{"source_file": data.get("source_file"), "source_location": f"L{n}"} for n in use["lines"]]
+            out.append((override, node, {"relation": use.get("relation"), **sites[0], "also_seen": sites[1:]}))
+    return out
+
+
+def _owners(graph: nx.Graph, node: str) -> list[str]:
+    """The types or files that declare ``node``."""
+    return [str(s) for s, _, d in graph.in_edges(node, data=True) if d.get("relation") in _MEMBER_RELATIONS
+            ] if isinstance(graph, nx.DiGraph) else []
+
+
 def _out_edges(graph: nx.Graph, node: str) -> list[tuple[str, str, dict]]:
     if isinstance(graph, nx.DiGraph):
         return list(graph.out_edges(node, data=True))
@@ -657,17 +694,30 @@ def _file_section(title: str, files: dict[str, set[int]], limit: int | None, hin
 
 
 def possible_use_lines(graph: nx.Graph, seed: str, *, every: bool = False, all_hint: str = "--all") -> list[str]:
-    """The section on ``possible_uses``, empty when there is none. The files that
-    use the type that declares ``seed`` come first: they are the likeliest."""
+    """The section on ``possible_uses``, then the kinds of use that nothing in the
+    graph shows. Empty when there is neither. The files that use the type that
+    declares ``seed`` come first: they are the likeliest."""
     files = possible_uses(graph, seed)
     if not files:
-        return []
-    owners = [str(s) for s, _, d in graph.in_edges(seed, data=True) if d.get("relation") in _MEMBER_RELATIONS
-              ] if isinstance(graph, nx.DiGraph) else []
-    near = {hit.via_file or "" for owner in owners for hit in affected_nodes(graph, owner, depth=1)}
+        return _unseen_uses(graph, seed)
+    near = {hit.via_file or "" for owner in _owners(graph, seed) for hit in affected_nodes(graph, owner, depth=1)}
     limit = None if every else _MAYBE_FILES if len(files) <= _MAYBE_FILES else _OTHER_FILES
     home = str(graph.nodes[seed].get("source_file") or "")
-    return _file_section("May use it (receiver type not found)", files, limit, f"{all_hint} lists all", home, near)
+    return [*_file_section("May use it (receiver type not found)", files, limit, f"{all_hint} lists all", home, near),
+            *_unseen_uses(graph, seed)]
+
+
+def _unseen_uses(graph: nx.Graph, seed: str) -> list[str]:
+    data = graph.nodes[seed]
+    out = []
+    if data.get("shares_name_with_field"):
+        name = _node_label(graph, seed).strip(".()")
+        out.append(f"This is the constructor. The field {name} is not in the graph, nor is who reads it: search the code.")
+    if data.get("overrides_outside"):
+        out.append("Overrides a member declared outside the project: calls through that type are not listed.")
+    if _node_label(graph, seed).startswith(".operator"):
+        out.append("Uses written with the operator are not linked: search the code for them.")
+    return out
 
 
 def _uses_without_edge(graph: nx.Graph, seed: str, relations: tuple[str, ...], *, every: bool = False,
@@ -679,10 +729,7 @@ def _uses_without_edge(graph: nx.Graph, seed: str, relations: tuple[str, ...], *
     overrides = {path: lines for path, lines in override_uses(graph, seed).items() if path not in (listed or ())}
     out = _file_section("Override it or use an override", overrides, None if every else _OTHER_FILES,
                         f"{all_hint} lists all", home)
-    out += possible_use_lines(graph, seed, every=every, all_hint=all_hint)
-    if _node_label(graph, seed).startswith(".operator"):
-        out.append("Uses written with the operator are not linked: search the code for them.")
-    return out
+    return out + possible_use_lines(graph, seed, every=every, all_hint=all_hint)
 
 
 # How languages name the member a construction call links to.
